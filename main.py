@@ -97,19 +97,17 @@ class CXHBot:
         if not quiet:
             self._log_status('success', f'Аккаунт Playerok доступен: {account.username}')
 
-        if cfg['bot']['proxy']:
-            if not ut.proxy_reachable(cfg['bot']['proxy'], 'https://api.telegram.org/'):
-                if not quiet:
-                    self._log_status('error', 'Прокси Telegram недоступен')
-                return False
-            if not quiet:
-                self._log_status('success', 'Прокси Telegram в порядке')
-
-        if not ut.tg_ok():
-            if not ut.tg_api_reachable(cfg['bot'].get('proxy')):
-                self._log_status('error', 'api.telegram.org недоступен — нужны прокси или VPN')
-                return False
-            self._log_status('error', 'Неверный токен бота Telegram')
+        from aiogram.exceptions import TelegramAPIError, TelegramUnauthorizedError
+        from aiogram.utils.token import TokenValidationError
+        from lib.telegram import create_telegram_bot
+        try:
+            async with create_telegram_bot(cfg['bot']['token'], cfg['bot'].get('proxy')) as bot:
+                await bot.get_me(request_timeout=15)
+        except (TelegramUnauthorizedError, TokenValidationError):
+            self._log_status('error', 'Telegram отклонил токен бота')
+            return False
+        except (TelegramAPIError, ValueError, OSError) as exc:
+            self._log_status('error', f'Ошибка подключения к Telegram ({type(exc).__name__}). Проверьте сеть и системный прокси или bot.proxy.')
             return False
         if not quiet:
             self._log_status('success', 'Бот Telegram в порядке')

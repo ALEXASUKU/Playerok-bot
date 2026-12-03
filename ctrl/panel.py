@@ -8,7 +8,7 @@ import time
 from threading import Event
 from typing import Any, Awaitable, Callable
 
-from aiogram import BaseMiddleware, Bot, Dispatcher
+from aiogram import BaseMiddleware, Dispatcher
 from aiogram.dispatcher.event.bases import UNHANDLED
 from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 from aiogram.types import (
@@ -21,13 +21,13 @@ from aiogram.types import (
     TelegramObject,
     Update,
 )
-from aiogram.client.session.aiohttp import AiohttpSession
+from lib.telegram import create_telegram_bot
 from lib.cfg import AppConf as cfg
 from lib.ext import all_extensions
 from lib.bus import fire as dispatch
 from colorama import Fore
 from lib.consts import C_SUCCESS, C_BRIGHT
-from lib.util import draw_box, get_bot_log_path, proxy_url_for_aiogram
+from lib.util import draw_box, get_bot_log_path
 from . import router as main_router
 from .cmd import router as cmd_router
 from . import ui as templ
@@ -178,14 +178,7 @@ class Panel:
         config = cfg.read('config')
         self.token = config['bot']['token']
         self.proxy = config['bot']['proxy']
-        if self.proxy:
-            purl = proxy_url_for_aiogram(self.proxy)
-            session = AiohttpSession(proxy=purl) if purl else None
-            if self.proxy and not purl:
-                logger.warning('Некорректный bot.proxy в config — Telegram без прокси-сессии')
-        else:
-            session = None
-        self.bot = Bot(token=self.token, session=session)
+        self.bot = create_telegram_bot(self.token, self.proxy)
         self.dp = Dispatcher()
         self.dp.update.outer_middleware(_TgRawUpdateMiddleware())
         mw = _TelegramInboundDebugMiddleware()
