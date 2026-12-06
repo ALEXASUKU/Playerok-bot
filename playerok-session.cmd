@@ -9,7 +9,7 @@ if not exist ".venv\Scripts\python.exe" (
     pause
     exit /b 1
 )
-".venv\Scripts\python.exe" -m lib.session
+".venv\Scripts\python.exe" -m lib.session %*
 set "result=%errorlevel%"
 pause
 exit /b %result%

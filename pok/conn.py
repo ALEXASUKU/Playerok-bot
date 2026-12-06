@@ -6,6 +6,7 @@ import mimetypes
 import os
 import tempfile
 import threading
+import time
 import uuid
 from contextlib import ExitStack
 from urllib.parse import urlparse
@@ -16,8 +17,9 @@ from typing import Iterator, Literal
 
 import certifi
 import curl_cffi
+from curl_cffi.requests.exceptions import RequestException
 
-from constants.contracts import ORIGIN
+from constants.contracts import ORIGIN, READ_OPERATIONS
 from constants.transport import (
     DEFAULT_TIMEOUT,
     DEFAULT_USER_AGENT,
@@ -28,7 +30,7 @@ from constants.transport import (
     MESSAGE_PAGE_SIZE,
     VIEWER_FIELDS,
 )
-from lib.util import ascii_safe_ca_bundle, proxy_url_for_requests
+from lib.util import ascii_safe_ca_bundle, cookie_header_from_jar, proxy_url_for_requests
 
 from . import models as types
 from .cookies import parse_cookies, parse_cookies_lenient
@@ -38,6 +40,9 @@ from .transport import GraphQLTransport, ResponseContractError
 
 PUBLISHABLE_STAGES = (ListingStage.DRAFT, ListingStage.DECLINED, ListingStage.EXPIRED, ListingStage.SOLD)
 BOOSTABLE_STAGES = (ListingStage.APPROVED, ListingStage.PENDING_MODERATION, ListingStage.PENDING_APPROVAL)
+AUTH_COOKIE_NAMES = ('token', 'access', 'refresh')
+AUTH_REFRESH_URL = 'https://sapi.playerok.com/auth/v1/auth/refresh'
+ACCESS_REFRESH_MARGIN = 60
 
 
 def active_conn() -> Conn | None:
@@ -60,6 +65,10 @@ class Conn:
         self.base_url = ORIGIN
         self.logger = getLogger("pl.conn")
         self._cookies_lock = RLock()
+        self._cookie_revision = 0
+        self._refresh_lock = RLock()
+        self._refresh_retry_at = 0.0
+        self._last_refresh_revision = None
         self._sessions_lock = RLock()
         self._configure_credentials(token, cookies, ddg5)
         self._ca_bundle = ascii_safe_ca_bundle() or certifi.where()
@@ -109,58 +118,139 @@ class Conn:
         return parse_cookies(cookies)
 
     def _cookie_header(self):
-        with self._cookies_lock:
-            return "; ".join(f"{key}={value}" for key, value in self.cookies.items() if value)
+        return cookie_header_from_jar(self.cookie_snapshot()[1])
 
-    def _ingest_set_cookie(self, response):
+    def cookie_snapshot(self) -> tuple[int, dict[str, str]]:
+        with self._cookies_lock:
+            return self._cookie_revision, self.cookies.copy()
+
+    def _ingest_set_cookie(self, response, sent, *, refresh_response=False):
         headers = getattr(response, "headers", None)
         get_list = getattr(headers, "get_list", None)
         if not callable(get_list):
             return
-        for value in get_list("set-cookie") or []:
-            self._ingest_cookie_header(value)
+        revision, previous = sent
+        with self._cookies_lock:
+            if revision != self._cookie_revision or previous.get("token") != self.token:
+                # This response belongs to a session that was replaced while the request ran.
+                return
+            updates = {}
+            domains = ("", "playerok.com", "sapi.playerok.com") if refresh_response else ("", "playerok.com")
+            for value in get_list("set-cookie") or []:
+                updates.update(self._response_cookies(value, domains))
+            for name, cookie in updates.items():
+                if self.cookies.get(name) == previous.get(name):
+                    self._update_cookie(name, cookie)
+            self.token = self.cookies.get("token", "")
+            self.ddg5 = self.cookies.get("__ddg5_", "")
+            if any(self.cookies.get(name) != previous.get(name) for name in AUTH_COOKIE_NAMES):
+                self._cookie_revision += 1
 
-    def _ingest_cookie_header(self, value):
+    def _response_cookies(self, value, domains):
         parsed = SimpleCookie()
         try:
             parsed.load(value)
         except CookieError:
             self.logger.warning("Отклонён некорректный Set-Cookie")
-            return
-        for name, cookie in parsed.items():
-            if cookie["domain"] and cookie["domain"].lstrip(".").lower() != "playerok.com":
-                continue
-            if cookie["path"] not in ("", "/"):
-                continue
-            self._update_cookie(name, cookie)
+            return {}
+        return {name: cookie for name, cookie in parsed.items()
+                if cookie["domain"].lstrip(".").lower() in domains
+                and cookie["path"] in ("", "/")}
 
     def replace_cookies(self, cookies) -> None:
         parsed = parse_cookies_lenient(cookies)
         if not parsed.get("token"):
             raise ValueError("В новых Cookie нет token")
         with self._cookies_lock:
+            self._cookie_revision += 1
             self.cookies = parsed
             self.token = parsed.get("token", "")
             self.ddg5 = parsed.get("__ddg5_", "")
 
     def _update_cookie(self, name, cookie):
-        with self._cookies_lock:
-            if cookie["max-age"] == "0" or not cookie.value:
-                self.cookies.pop(name, None)
-            else:
-                try:
-                    self.cookies.update(parse_cookies({name: cookie.value}))
-                except (TypeError, ValueError):
-                    self.logger.warning("Отклонено значение Cookie %s", name)
-                    return
-            self.token = self.cookies.get("token", "")
+        if cookie["max-age"] == "0" or not cookie.value:
+            self.cookies.pop(name, None)
+            return
+        try:
+            self.cookies.update(parse_cookies({name: cookie.value}))
+        except (TypeError, ValueError):
+            self.logger.warning("Отклонено значение Cookie %s", name)
 
     @property
     def _timeout(self):
         return self.requests_timeout
 
     def request(self, method, url, headers, payload=None, files=None):
-        return self._transport.send(method, url, headers, payload, files)
+        if url != f'{ORIGIN}/graphql':
+            return self._transport.send(method, url, headers, payload, files)
+        self._refresh_access()
+        revision, _ = self.cookie_snapshot()
+        operation = (payload or {}).get('operationName')
+        try:
+            response = self._transport.send(method, url, headers, payload, files)
+        except (RequestApiError, RequestFailedError) as error:
+            denied = (getattr(error, 'error_code', '') in ('UNAUTHENTICATED', 'UNAUTHORIZED')
+                      or getattr(error.response, 'status_code', 0) == 401)
+            if denied and operation in READ_OPERATIONS and not files and self._refresh_access(after_denial=revision):
+                return self._transport.send(method, url, headers, payload, files)
+            raise
+        if operation == 'viewer' and response.json()['data'].get('viewer') is None:
+            if self._refresh_access(after_denial=revision):
+                return self._transport.send(method, url, headers, payload, files)
+        return response
+
+    def _refresh_access(self, *, after_denial: int | None = None) -> bool:
+        with self._refresh_lock:
+            sent = self.cookie_snapshot()
+            revision, jar = sent
+            if after_denial is not None and revision != after_denial:
+                return True
+            if self.anonymous:
+                return False
+            refresh = jar.get('refresh')
+            if not refresh:
+                claims = self._jwt_claims(jar.get('token', ''))
+                if claims.get('sid') and claims.get('type') != 'access':
+                    refresh = jar['token']
+            if not refresh:
+                return False
+            expiry = self._jwt_claims(jar.get('access', '')).get('exp')
+            if after_denial is None and jar.get('access') and (
+                    not isinstance(expiry, (int, float)) or expiry - time.time() > ACCESS_REFRESH_MARGIN):
+                return False
+            if revision == self._last_refresh_revision and time.monotonic() < self._refresh_retry_at:
+                return False
+            request_headers = {
+                'accept': '*/*', 'origin': ORIGIN, 'referer': f'{ORIGIN}/',
+                'user-agent': self.user_agent, 'cookie': cookie_header_from_jar({**jar, 'refresh': refresh}),
+            }
+            self._last_refresh_revision = revision
+            self._refresh_retry_at = time.monotonic() + 30
+            try:
+                reply = self._thread_session().post(
+                    AUTH_REFRESH_URL, headers=request_headers, timeout=self._timeout,
+                    allow_redirects=False, discard_cookies=True,
+                )
+            except (RequestException, OSError):
+                self.logger.debug('Не удалось продлить сессию Playerok: ошибка сети')
+                return False
+            if reply.status_code != 204:
+                self.logger.debug('Playerok не продлил сессию, HTTP %s', reply.status_code)
+                return False
+            self._ingest_set_cookie(reply, sent, refresh_response=True)
+            new_revision, current = self.cookie_snapshot()
+            self._last_refresh_revision = new_revision
+            if not current.get('access') or current['access'] == jar.get('access'):
+                return False
+            self.logger.info('Сессия Playerok продлена автоматически')
+            return True
+
+    def access_check_interval(self) -> float:
+        _, cookies = self.cookie_snapshot()
+        expiry = self._jwt_claims(cookies.get('access', '')).get('exp')
+        if isinstance(expiry, (float, int)) and expiry > time.time():
+            return min(900, max(15, expiry - time.time() - ACCESS_REFRESH_MARGIN))
+        return 900
 
     def forget_uncertain(self, prefix=None):
         self._transport.forget_uncertain(prefix)
@@ -187,14 +277,15 @@ class Conn:
         return response.json()["data"]
 
     @staticmethod
-    def _decode_jwt_sub(token: str) -> str | None:
+    def _jwt_claims(token: str) -> dict:
         try:
             payload_part = token.split('.')[1]
             padding = (4 - len(payload_part) % 4) % 4
             decoded = base64.urlsafe_b64decode(payload_part + '=' * padding)
-            return json.loads(decoded).get('sub')
+            claims = json.loads(decoded)
+            return claims if isinstance(claims, dict) else {}
         except (ValueError, TypeError, IndexError, KeyError, AttributeError):
-            return None
+            return {}
 
     def get(self) -> Conn:
         self._apply_viewer(self._graphql("viewer", {}).get("viewer"))
@@ -209,7 +300,7 @@ class Conn:
             raise UnauthorizedError()
         if not isinstance(data, dict) or not data.get("id"):
             raise ResponseContractError("Playerok не вернул id аккаунта")
-        token_subject = self._decode_jwt_sub(self.token)
+        token_subject = self._jwt_claims(self.token).get('sub')
         if token_subject and data["id"] != token_subject:
             raise HoneypotDetectedException(returned_id=data["id"], token_sub=token_subject)
         for attribute, field in VIEWER_FIELDS.items():

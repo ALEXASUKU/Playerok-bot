@@ -7,6 +7,7 @@ from curl_cffi.requests.exceptions import Timeout
 
 from constants.contracts import GRAPHQL_URL
 from constants.transport import DEFAULT_USER_AGENT
+from pok.conn import AUTH_REFRESH_URL, Conn
 from pok.contract import PERSISTED_QUERIES, QUERIES
 from pok.defs import RequestApiError, RequestFailedError, RequestSendingError
 from pok.transport import (
@@ -25,7 +26,7 @@ def response(body, status=200, headers=None):
 @pytest.fixture
 def transport():
     owner = SimpleNamespace(request_max_retries=2, user_agent=DEFAULT_USER_AGENT,
-                            _timeout=10, logger=Mock(), _cookie_header=lambda: "token=secret",
+                            _timeout=10, logger=Mock(), cookie_snapshot=lambda: (0, {"token": "secret"}),
                             _ingest_set_cookie=Mock())
     return GraphQLTransport(Mock(), owner, sleep=Mock())
 
@@ -37,6 +38,60 @@ def test_persisted_miss_retries_once_with_current_document(transport):
     assert result.json()["data"]["viewer"]["id"] == "viewer"
     assert transport.session.post.call_args.kwargs["json"]["query"] == QUERIES["viewer"]
     assert transport.session.get.call_count == transport.session.post.call_count == 1
+
+
+def cookie_response(body, *values, status=200):
+    headers = Mock()
+    headers.get_list.return_value = list(values)
+    return response(body, status=status, headers=headers)
+
+
+def test_refresh_rotates_credentials_and_preserves_a_newly_imported_session():
+    client = Conn(cookies={'token': 'original', 'refresh': 'refresh-original'})
+    client._session = Mock()
+    client._session.post.return_value = cookie_response(
+        {}, 'access=current; Domain=.playerok.com; Path=/',
+        'refresh=rotated; Domain=sapi.playerok.com; Path=/', status=204,
+    )
+    old = client.cookie_snapshot()
+    assert client._refresh_access()
+    client._session.post.assert_called_once()
+    assert client._session.post.call_args.args == (AUTH_REFRESH_URL,)
+    assert client.cookies['refresh'] == 'rotated'
+    client._ingest_set_cookie(cookie_response({}, 'token=; Max-Age=0'), old)
+    assert client.token == 'original'
+    pending = client.cookie_snapshot()
+    client.replace_cookies({'token': 'imported', 'access': 'browser'})
+    client._ingest_set_cookie(cookie_response({}, 'access=stale'), pending)
+    assert client.cookies['access'] == 'browser'
+
+
+def test_denied_viewer_refreshes_and_retries_only_the_read():
+    client = Conn(cookies={'token': 'original', 'refresh': 'refresh-original', 'access': 'expired-opaque'})
+    client._session = Mock()
+    client._session.get.side_effect = [
+        cookie_response({'data': {'viewer': None}}, 'token=; Max-Age=0'),
+        response({'data': {'viewer': {'id': 'account'}}}),
+    ]
+    client._session.post.return_value = cookie_response({}, 'access=updated; Domain=.playerok.com', status=204)
+    body = client.request('get', GRAPHQL_URL, {}, {'operationName': 'viewer'})
+    assert body.json()['data']['viewer']['id'] == 'account'
+    assert client.token == 'original'
+    assert client._session.get.call_count == 2
+    assert 'access=updated' in client._session.get.call_args.kwargs['headers']['cookie']
+    client._session.post.assert_called_once()
+
+
+def test_unauthenticated_mutation_is_not_replayed():
+    client = Conn(cookies={'token': 'original', 'refresh': 'refresh-original', 'access': 'opaque'})
+    client._session = Mock()
+    client._session.post.return_value = cookie_response(
+        {'errors': [{'extensions': {'code': 'UNAUTHENTICATED'}}]}, 'token=; Max-Age=0', status=401,
+    )
+    with pytest.raises(RequestApiError):
+        client.request('post', GRAPHQL_URL, {}, {'operationName': 'updateItem', 'variables': {'input': {'id': 'item'}}})
+    client._session.post.assert_called_once()
+    assert client.token == 'original'
 
 
 def test_network_error_never_retries_a_mutation(transport):
@@ -218,7 +273,7 @@ def _concurrency_transport(delay=0.2):
         return sessions.value
 
     owner = SimpleNamespace(request_max_retries=0, user_agent=DEFAULT_USER_AGENT, _timeout=10, logger=Mock(),
-                            _cookie_header=lambda: "", _ingest_set_cookie=Mock(), _thread_session=thread_session)
+                            cookie_snapshot=lambda: (0, {}), _ingest_set_cookie=Mock(), _thread_session=thread_session)
     return GraphQLTransport(None, owner, sleep=Mock()), active
 
 

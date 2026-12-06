@@ -19,6 +19,7 @@ from constants.transport import (
     PERSISTED_QUERY_MISSING,
     RETRYABLE_STATUSES,
 )
+from lib.util import cookie_header_from_jar
 
 from .contract import PERSISTED_QUERIES, QUERIES
 from .defs import (
@@ -239,8 +240,9 @@ class GraphQLTransport:
 
     def send_attempt(self, method, headers, prepared, original, files, readable):
         name = prepared["operationName"]
+        sent = self.owner.cookie_snapshot()
         outgoing = request_headers(name, prepared["variables"], self.owner.user_agent,
-                                   self.owner._cookie_header(), headers, bool(files))
+                                   cookie_header_from_jar(sent[1]), headers, bool(files))
         try:
             response = self.perform(method, outgoing, prepared, original, files)
         except (RequestException, OSError, TimeoutError) as error:
@@ -248,7 +250,13 @@ class GraphQLTransport:
                 raise MutationOutcomeUnknown(name) from None
             self.owner.logger.warning("GraphQL transport failed op=%s: %s", name, type(error).__name__)
             return None
-        self.owner._ingest_set_cookie(response)
+        # A denial can include a Set-Cookie that clears or replaces the browser's session.
+        if response.status_code == 200 and callable(getattr(response.headers, "get_list", None)):
+            if response.headers.get_list("set-cookie"):
+                body = response_json(response)
+                data = body.get("data")
+                if isinstance(data, dict) and not body.get("errors") and (name != "viewer" or data.get("viewer")):
+                    self.owner._ingest_set_cookie(response, sent)
         self.owner.logger.debug("GraphQL response op=%s status=%s", name, response.status_code)
         return response
 

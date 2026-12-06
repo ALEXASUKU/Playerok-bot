@@ -221,6 +221,8 @@ class MarketBridge:
         except Exception:
             conn.close()
             raise
+        self._cookie_snapshot = self._config_cookie_jar(self.config['account'])
+        self._auth_alerted = False
         self._thread_chat_handles:        dict[str, object]  = {}
         self._chat_msg_history:           dict[str, deque]   = {}
         self._chat_msg_history_lock       = Lock()
@@ -321,11 +323,9 @@ class MarketBridge:
         return jar
 
     def _persist_rotated_cookies(self) -> bool:
-        if not hasattr(self.account, '_cookie_header'):
+        if not hasattr(self.account, 'cookie_snapshot'):
             return False
-        live = dict(getattr(self.account, 'cookies', {}) or {})
-        if not live.get('token'):
-            return False
+        _, live = self.account.cookie_snapshot()
         config = cfg.read('config')
         account_cfg = config.get('account') or {}
         stored = self._config_cookie_jar(account_cfg)
@@ -336,14 +336,21 @@ class MarketBridge:
             self._cookie_snapshot = dict(stored)
             if stored.get('token') and stored != live:
                 self.account.replace_cookies(stored)
-                self._auth_alerted = False
+                feed = getattr(self, '_feed', None)
+                if feed is not None:
+                    feed.reconnect()
                 logger.info('Cookie Playerok из настроек применены без перезапуска')
             return False
-        if live == stored:
+        if not live.get('token') or live == stored:
             return False
         account_cfg['cookies'] = '; '.join(f'{k}={v}' for k, v in live.items() if v)
         account_cfg['token'] = live.get('token', '')
-        account_cfg['ddg5'] = live.get('__ddg5_', '') or account_cfg.get('ddg5', '')
+        account_cfg['ddg5'] = live.get('__ddg5_', '')
+        latest_config = cfg.read('config')
+        if self._config_cookie_jar(latest_config['account']) != stored:
+            return False
+        account_cfg = {**latest_config['account'], **{key: account_cfg[key] for key in ('token', 'cookies', 'ddg5')}}
+        config = latest_config
         config['account'] = account_cfg
         cfg.write('config', config)
         self.config = config
@@ -352,15 +359,52 @@ class MarketBridge:
         return True
 
     def _report_auth_failure(self, exc: Exception) -> None:
-        logger.error('Сессия Playerok недействительна: %s', exc)
         if getattr(self, '_auth_alerted', False):
             return
         self._auth_alerted = True
+        logger.error('Playerok не подтвердил сессию (%s)', type(exc).__name__)
+        from lib.util import session_command
         self._push_notify('system', _log_text(
-            title='🔑 Сессия Playerok недействительна',
-            text='Автоматизация не может работать с аккаунтом. Экспортируйте свежие Cookie из браузера и загрузите их: '
-                 '<b>Настройки → Вход на Playerok</b>. Используйте тот же IP и User-Agent, что в браузере.',
+            title='🔑 Playerok не принимает сессию',
+            text='Проверка авторизации не подтвердила доступ к магазину. Velqo продолжит проверять доступ. '
+                 f'Если на сайте выход из аккаунта или сессия отозвана, войдите снова и обновите её через '
+                 f'<code>{session_command()}</code> на машине бота.',
         ), None)
+
+    def _access_check_loop(self) -> None:
+        failures = 0
+        while not self._stop_event.is_set():
+            delay = 900
+            try:
+                self._verify_access()
+                delay = self.account.access_check_interval()
+                if getattr(self, '_auth_alerted', False) and not self._stop_event.is_set():
+                    logger.info('Playerok снова принимает сессию.')
+                    self._auth_alerted = False
+                    if self._feed is not None and not self._feed.health()['connected']:
+                        self._feed.reconnect()
+                failures = 0
+            except HoneypotDetectedException as exc:
+                self._report_auth_failure(exc)
+                delay = 60
+            except (UnauthorizedError, RequestApiError, RequestFailedError) as exc:
+                delay = 30
+                if (isinstance(exc, UnauthorizedError)
+                        or getattr(exc, 'error_code', '') in ('UNAUTHENTICATED', 'UNAUTHORIZED')
+                        or getattr(getattr(exc, 'response', None), 'status_code', 0) == 401):
+                    failures += 1
+                    if failures >= 3:
+                        self._report_auth_failure(exc)
+                    if getattr(self, '_auth_alerted', False):
+                        delay = 60
+                else:
+                    failures = 0
+                    logger.warning('Проверка доступа к Playerok временно не выполнена (%s)', type(exc).__name__)
+            except Exception:
+                failures = 0
+                delay = 30
+                logger.exception('Ошибка проверки доступа к Playerok')
+            self._stop_event.wait(delay)
 
     def _verify_access(self) -> None:
         self._sync_profile()
@@ -1153,22 +1197,6 @@ class MarketBridge:
                 if self._stop_event.wait(3):
                     return
 
-        def _access_check_loop():
-            while not self._stop_event.is_set():
-                try:
-                    self._verify_access()
-                    self._auth_alerted = False
-                except (UnauthorizedError, HoneypotDetectedException) as exc:
-                    self._report_auth_failure(exc)
-                except RequestApiError as exc:
-                    if exc.error_code in ('UNAUTHENTICATED', 'UNAUTHORIZED', 'FORBIDDEN'):
-                        self._report_auth_failure(exc)
-                    else:
-                        logger.error('Ошибка проверки блокировки: %s', exc)
-                except Exception:
-                    logger.error('Ошибка проверки блокировки: %s', traceback.format_exc())
-                if self._stop_event.wait(900):
-                    return
 
         def _reactivate_expired_loop():
             while not self._stop_event.is_set():
@@ -1309,7 +1337,7 @@ class MarketBridge:
                 if self._stop_event.wait(iv):
                     return
 
-        targets = (_sync_loop, _access_check_loop, _reactivate_expired_loop, _reactivate_poll_loop, _elevate_loop, _update_check_loop, _broadcast_loop)
+        targets = (_sync_loop, self._access_check_loop, _reactivate_expired_loop, _reactivate_poll_loop, _elevate_loop, _update_check_loop, _broadcast_loop)
         started_names = getattr(self, '_started_worker_names', set())
         self._started_worker_names = started_names
         for target in targets:

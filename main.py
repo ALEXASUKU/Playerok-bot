@@ -204,15 +204,18 @@ class CXHBot:
                     config['bot']['proxy'] = ''
 
         while not config['account'].get('cookies') and not config['account'].get('token'):
+            from lib.session import parse_session
             val = ask_step('Токен сессии Playerok', [
                 'Войдите в свой магазин на playerok.com. На этой вкладке откройте расширение Cookie-Editor.',
-                'Найдите запись token и скопируйте поле Value целиком. Ссылка на расширение есть в README.',
+                'Выберите Export → Header String и вставьте строку целиком. Можно вставить только Value записи token.',
             ])
-            if not ut.token_ok(val):
+            try:
+                auth = parse_session(val)
+            except (TypeError, ValueError):
                 step -= 1
                 self._log_status('error', 'Введите действительный токен сессии Playerok')
                 continue
-            config['account']['token'] = val
+            config['account'].update(auth)
             cfgmod.AppConf.write('config', config)
             prompted = True
             self._log_status('success', 'Токен Playerok сохранён')
@@ -349,9 +352,12 @@ class CXHBot:
                 LOG.warning('Playerok отклонил подключение (%s). Проверьте доступ к магазину на сайте. '
                             'Для замены сессии используйте %s. Панель Telegram доступна.',
                             type(exc).__name__, ut.session_command())
-                while account == cfgmod.AppConf.read('config')['account']:
+                checks = 15
+                while account == cfgmod.AppConf.read('config')['account'] and checks:
                     if await self._wait_for_stop(4):
                         return
+                    if isinstance(exc, UnauthorizedError):
+                        checks -= 1
                 delay = 5
                 continue
             except (RequestSendingError, RequestApiError, RequestFailedError, OSError) as exc:

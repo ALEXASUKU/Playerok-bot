@@ -256,6 +256,15 @@ class Feed:
                 continue
             worker.join(timeout=max(0.0, deadline - time.monotonic()))
 
+    def reconnect(self) -> None:
+        with self._ws_generation_lock:
+            ws = self.ws
+        if ws is not None:
+            try:
+                ws.abort()
+            except OSError:
+                pass
+
     def _sleep(self, seconds: float) -> bool:
         return self._stop_event.wait(seconds)
 
