@@ -18,7 +18,7 @@ SCREEN = 5000
 
 def listing(item_id, status, priority="DEFAULT", keep=False, reviews=5, name="Telegram Premium 1 месяц"):
     return my_item({"__typename": "MyItem", "id": item_id, "slug": f"slug-{item_id}", "name": name, "price": 310,
-                    "rawPrice": 330, "status": status, "priority": priority, "keepInSale": keep,
+                    "rawPrice": 330, "editable": True, "status": status, "priority": priority, "keepInSale": keep,
                     "keepInSaleAvailable": True, "viewsCounter": 12,
                     "user": {"__typename": "UserFragment", "id": "seller", "username": "seller", "role": "USER",
                              "testimonialCounter": reviews}})
@@ -61,6 +61,11 @@ class FakeEngine:
 
     def set_keep_in_sale(self, item_id, value):
         self.calls.append(("keep", item_id, value))
+        return self.items[item_id]
+
+    def set_listing_price(self, item_id, expected, price):
+        self.calls.append(("price", item_id, expected, price))
+        self.items[item_id].raw_price = price
         return self.items[item_id]
 
     def clone_options(self, item_id):
@@ -194,3 +199,39 @@ def test_missing_engine_and_missing_listing_show_errors(items_panel, monkeypatch
     monkeypatch.setattr(core, "live_bridge", lambda: None)
     press(instance, keys.PduItemsGrid(page=0).pack())
     assert session.calls.count("EditMessageText") >= 2
+
+
+def test_price_preset_ignores_old_quote_and_double_tap(items_panel):
+    instance, session, engine = items_panel
+    press(instance, open_item("live"), act("price"), act("discount_10"))
+    assert "🏷 Цена и скидка" in shown(session)
+    first = next(key for key in session.buttons if 'price_ok_' in key)
+    press(instance, open_item("live"), act("price"), act("discount_20"), first)
+    assert not engine.calls
+    second = next(key for key in session.buttons if 'price_ok_' in key and key != first)
+    press(instance, second, second, concurrent=True)
+    assert engine.calls == [("price", "live", 330, 264)]
+
+
+def test_price_custom_input_flow(items_panel):
+    instance, session, engine = items_panel
+    press(instance, open_item("live"), act("price"))
+    asyncio.run(instance.dp.feed_update(instance.bot, smoke.text_update("750")))
+    confirm = next(key for key in session.buttons if 'price_ok_' in key)
+    assert not engine.calls
+    press(instance, confirm)
+    assert engine.calls == [("price", "live", 330, 750)]
+
+
+def test_search_filters_and_resets(items_panel):
+    instance, session, engine = items_panel
+    engine.items["sold"].name = "Другое название"
+    grid = keys.PduItemsGrid(page=0).pack()
+    press(instance, grid, act("search"))
+    asyncio.run(instance.dp.feed_update(instance.bot, smoke.text_update("тЕЛеграм")))
+    assert 'Совпадений нет' in session.texts[-1]
+    press(instance, act("search"))
+    asyncio.run(instance.dp.feed_update(instance.bot, smoke.text_update("PREMIUM")))
+    assert 'Всего: <b>1' in session.texts[-1]
+    press(instance, act("clear_search"))
+    assert 'Всего: <b>2' in session.texts[-1]

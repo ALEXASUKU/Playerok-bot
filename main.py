@@ -27,7 +27,8 @@ COLOR_MAP = {
 
 class CXHBot:
 
-    def __init__(self):
+    def __init__(self, *, service: bool = False):
+        self.service = service
         self.loop: Optional[asyncio.AbstractEventLoop] = None
         self._shutdown_flag = False
         self._shutdown_event: asyncio.Event | None = None
@@ -75,28 +76,7 @@ class CXHBot:
                 return True
         return False
 
-    async def _test_all_connections(self, cfg: Dict[str, Any], quiet: bool = False) -> bool:
-        if cfg['account']['proxy']:
-            if not ut.proxy_reachable(cfg['account']['proxy']):
-                if not quiet:
-                    self._log_status('error', 'Прокси Playerok недоступен')
-                return False
-            if not quiet:
-                self._log_status('success', 'Прокси Playerok в порядке')
-
-        account, account_error = await asyncio.to_thread(ut.probe_account)
-        if account is None:
-            self._log_status('error', f'Playerok: аккаунт, Cookie или сеть — {account_error}')
-            return False
-        try:
-            if account.is_blocked:
-                self._log_status('error', 'Аккаунт заблокирован на Playerok')
-                return False
-        finally:
-            account.close()
-        if not quiet:
-            self._log_status('success', f'Аккаунт Playerok доступен: {account.username}')
-
+    async def _test_telegram_connection(self, cfg: Dict[str, Any], quiet: bool = False) -> bool:
         from aiogram.exceptions import TelegramAPIError, TelegramUnauthorizedError
         from aiogram.utils.token import TokenValidationError
         from lib.telegram import create_telegram_bot
@@ -112,8 +92,6 @@ class CXHBot:
         if not quiet:
             self._log_status('success', 'Бот Telegram в порядке')
 
-        if not quiet:
-            self._log_status('success', 'Все проверки связи пройдены')
         return True
 
     async def _interactive_config(self) -> None:
@@ -226,15 +204,18 @@ class CXHBot:
                     config['bot']['proxy'] = ''
 
         while not config['account'].get('cookies') and not config['account'].get('token'):
-            from getpass import getpass
-            val = getpass('Токен сессии вашего магазина Playerok: ').strip()
+            val = ask_step('Токен сессии Playerok', [
+                'Войдите на playerok.com в Chrome или Edge и нажмите F12.',
+                'Application → Cookies → https://playerok.com → token. Скопируйте поле Value.',
+            ])
             if not ut.token_ok(val):
+                step -= 1
                 self._log_status('error', 'Введите действительный токен сессии Playerok')
                 continue
             config['account']['token'] = val
             cfgmod.AppConf.write('config', config)
             prompted = True
-            step += 1
+            self._log_status('success', 'Токен Playerok сохранён')
 
         if not (config['account'].get('proxy') or '') and not config['account'].get('proxy_prompt_ok'):
             val = ask_step(
@@ -263,9 +244,9 @@ class CXHBot:
                     config['account']['proxy'] = ''
 
         config = cfgmod.AppConf.read('config')
-        self._log_status('note', 'Проверка сети и токенов…')
+        self._log_status('note', 'Подключение к Telegram…')
         self._flush_output()
-        if await self._test_all_connections(config, quiet=not prompted):
+        if await self._test_telegram_connection(config, quiet=not prompted):
             return
         self._log_status('warn', 'Проверка связи не пройдена — конфигурация не изменена')
         self._log_status(
@@ -356,40 +337,66 @@ class CXHBot:
 
     async def _launch_market_engine(self) -> None:
         from bot.core import make_bridge
-        from pok.defs import RequestSendingError
-        try:
-            bridge = await asyncio.to_thread(make_bridge)
-            self._bridge = bridge
-            await bridge.start()
+        from pok.defs import (UnauthorizedError, BotCheckDetectedException, CloudflareDetectedException,
+                              HoneypotDetectedException, RequestSendingError, RequestApiError, RequestFailedError)
+        delay = 5
+        while not self._shutdown_event.is_set():
+            account = cfgmod.AppConf.read('config')['account']
+            try:
+                self._bridge = await asyncio.to_thread(make_bridge)
+            except (UnauthorizedError, ValueError, PermissionError, BotCheckDetectedException,
+                    CloudflareDetectedException, HoneypotDetectedException) as exc:
+                LOG.warning('Playerok отклонил подключение (%s). Проверьте доступ к магазину на сайте. '
+                            'Для замены сессии используйте %s. Панель Telegram доступна.',
+                            type(exc).__name__, ut.session_command())
+                while account == cfgmod.AppConf.read('config')['account']:
+                    if await self._wait_for_stop(4):
+                        return
+                delay = 5
+                continue
+            except (RequestSendingError, RequestApiError, RequestFailedError, OSError) as exc:
+                LOG.warning('Playerok недоступен (%s). Следующая попытка через %s с.', type(exc).__name__, delay)
+                if await self._wait_for_stop(delay):
+                    return
+                delay = min(120, delay * 2)
+                continue
+            await self._bridge.start()
             await self._shutdown_event.wait()
-        except RequestSendingError as exc:
-            LOG.error('  %s✗%s  Playerok недоступен: проверьте прокси и сеть.', const.C_ERROR, Fore.RESET)
-            LOG.error('  %s%s', const.C_TEXT, str(exc)[:500])
-            LOG.error('  %sПроверьте account.proxy в conf/config.json%s', const.C_DIM, Fore.RESET)
-            raise SystemExit(1) from None
+            return
+
+    async def _wait_for_stop(self, seconds: int) -> bool:
+        try:
+            await asyncio.wait_for(self._shutdown_event.wait(), timeout=seconds)
+            return True
+        except TimeoutError:
+            return False
 
     async def _run(self) -> None:
         self._shutdown_flag = False
         self._shutdown_event = asyncio.Event()
-        ut.clear_terminal()
+        if sys.stdout.isatty():
+            ut.clear_terminal()
         quick_restart = os.environ.pop('CXH_FAST_REBOOT', None) == '1'
         ut.check_requirements(os.path.join(ut.project_root_dir(), 'requirements.txt'))
         ut.setup_logging()
-        ut.set_console_title(f'Velqo {const.VERSION}')
+        if sys.stdout.isatty():
+            ut.set_console_title(f'Velqo {const.VERSION}')
 
         if quick_restart:
             LOG.info('%s↻ Перезапуск%s %s%s', const.C_DIM, Fore.RESET, const.VERSION, Fore.RESET)
         else:
-            LOG.info(
-                '%sVelqo%s %s%s · автоматизация%s',
-                const.C_PRIMARY,
-                Fore.RESET,
-                const.C_DIM,
-                const.VERSION,
-                Fore.RESET,
-            )
+            ut.print_banner(const.VERSION)
 
-        await self._interactive_config()
+        if self.service:
+            config = cfgmod.AppConf.read('config')
+            if (self._is_field_empty(config, 'bot.token', 'bot.password_hash')
+                    or not (config['account'].get('cookies') or config['account'].get('token'))):
+                LOG.error('Пройдите первоначальную настройку: .venv/bin/python main.py --setup')
+                raise SystemExit(78)
+            if not await self._test_telegram_connection(config):
+                raise SystemExit(1)
+        else:
+            await self._interactive_config()
 
         await self._startup_auto_update()
 
@@ -459,5 +466,17 @@ class CXHBot:
 
 
 if __name__ == '__main__':
-    bot = CXHBot()
-    bot.run()
+    import argparse
+    parser = argparse.ArgumentParser(description='Velqo · панель продавца Playerok')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--setup', action='store_true', help='Настроить подключения и выйти')
+    modes.add_argument('--service', action='store_true', help='Запуск с готовыми настройками без запросов ввода')
+    args = parser.parse_args()
+    bot = CXHBot(service=args.service)
+    if args.setup:
+        colorama_init()
+        ut.setup_logging()
+        ut.print_banner(const.VERSION)
+        asyncio.run(bot._interactive_config())
+    else:
+        bot.run()

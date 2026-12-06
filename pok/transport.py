@@ -187,7 +187,10 @@ class GraphQLTransport:
             try:
                 return self.send_prepared(prepared, payload, headers, files)
             except (MutationOutcomeUnknown, ResponseContractError):
-                if operation not in IDEMPOTENT_OPERATIONS:
+                variables = prepared["variables"]
+                price_only = (operation == "updateItem" and not variables.get("addedAttachments")
+                              and set(variables.get("input") or {}) == {"id", "price"})
+                if operation not in IDEMPOTENT_OPERATIONS and not price_only:
                     self.uncertain_mutations.add(key)
                 raise MutationOutcomeUnknown(operation) from None
 

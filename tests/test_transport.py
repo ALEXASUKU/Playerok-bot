@@ -68,6 +68,15 @@ def test_successful_mutation_does_not_block_following_edits(transport):
     assert transport.session.post.call_count == 2
 
 
+def test_price_only_timeout_does_not_lock_manual_future_edits(transport):
+    transport.session.post.side_effect = Timeout("network")
+    payload = {"operationName": "updateItem", "variables": {"input": {"id": "fixture", "price": 200}}}
+    with pytest.raises(MutationOutcomeUnknown):
+        transport.send("post", GRAPHQL_URL, {}, payload)
+    assert transport.session.post.call_count == 1
+    assert not transport.uncertain_mutations
+
+
 def test_graphql_internal_error_marks_write_outcome_unknown(transport):
     transport.session.post.return_value = response({"errors": [{"extensions": {"code": "INTERNAL_SERVER_ERROR"}}]})
     payload = {"operationName": "publishItem", "variables": {"input": {"itemId": "fixture"}}}

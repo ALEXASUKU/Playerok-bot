@@ -127,6 +127,9 @@ async def hx_061(callback: CallbackQuery, callback_data: calls.PduRootNav, state
     to = callback_data.to
     if to == 'default':
         await emit_overlay(state, callback.message, templ.fac_040(), templ.fac_039(), callback)
+    elif to == 'health':
+        from .cmd import status_text
+        await emit_overlay(state, callback.message, status_text(), templ.fac_023(calls.PduRootNav(to='default').pack()), callback)
     elif to == 'profile':
         try:
             text = await asyncio.to_thread(templ.fac_049)

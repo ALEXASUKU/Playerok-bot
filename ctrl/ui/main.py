@@ -236,17 +236,18 @@ def fac_014(calling_name: str, chat_link: str) -> str:
 
 
 def fac_040() -> str:
-    return (
-        '🏠 <b>Главное меню</b>\n\n'
-        f'{fac_003()}\n\n'
-        'Профиль, уведомления и расширения — кнопками ниже. Настройки бота и статистика — в разделе «Настройки».'
-    )
+    from bot.core import live_bridge
+    account = getattr(live_bridge(), 'account', None)
+    name = getattr(account, 'username', None)
+    shop = html_module.escape(str(name)) if name else 'ожидает подключения'
+    return f'{fac_003()}\nПанель продавца\n\nМагазин Playerok · <b>{shop}</b>'
 
 
 def fac_039() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(text='📦 Мои лоты', callback_data=calls.PduItemsGrid(page=0).pack()),
+            InlineKeyboardButton(text='📤 Авто-выдача', callback_data=calls.PduFulfillGrid(page=0).pack()),
         ],
         [
             InlineKeyboardButton(text='⚙️ Настройки', callback_data=calls.PduPrefsScope(to='index').pack()),
@@ -258,8 +259,9 @@ def fac_039() -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton(text='🛠 Система', callback_data=calls.PduRootNav(to='system').pack()),
+            InlineKeyboardButton(text='📡 Состояние', callback_data=calls.PduRootNav(to='health').pack()),
         ],
-        [InlineKeyboardButton(text='🐙 GitHub', url='https://github.com/ALEXASUKU/Playerok-bot')],
+        [InlineKeyboardButton(text='📖 Руководство', url='https://github.com/ALEXASUKU/Playerok-bot#readme')],
     ])
 
 

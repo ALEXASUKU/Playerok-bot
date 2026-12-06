@@ -151,9 +151,13 @@ async def on_cmd_status(message: types.Message, state: FSMContext):
     config = cfg.read('config')
     if message.from_user.id not in config['bot']['admins']:
         return await adm_gate(message, state)
+    await message.answer(status_text(), parse_mode='HTML')
 
+
+def status_text() -> str:
     from bot.core import live_bridge
     from ctrl.panel import get_panel
+    from lib.util import session_command
 
     bridge = live_bridge()
     panel = get_panel()
@@ -191,7 +195,10 @@ async def on_cmd_status(message: types.Message, state: FSMContext):
         f'♻️ Перезапусков Feed: {int(market.get("feed_restarts") or 0)}'
         f'{error_line}'
     )
-    await message.answer(text, parse_mode='HTML')
+    if bridge is None:
+        text += ('\n\nМагазин ожидает подключения. Причина указана в журнале Velqo. '
+                 f'Для замены сессии запустите <code>{session_command()}</code> там, где установлен бот.')
+    return text
 
 
 @router.message(Command('logs'))

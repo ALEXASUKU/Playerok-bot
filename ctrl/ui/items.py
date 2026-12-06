@@ -54,24 +54,29 @@ def keep_in_sale_editable(item) -> bool:
     return bool(item.keep_in_sale_available and item.status in BOOSTABLE_STAGES and item.priority == BoostLevel.PREMIUM)
 
 
-def items_text(items: list, page: int) -> str:
+def items_text(items: list, page: int, query: str = '') -> str:
     total = len(items)
     active = sum(1 for i in items if i.status in BOOSTABLE_STAGES)
     stopped = [i for i in items if i.status in PUBLISHABLE_STAGES]
     restorable = sum(1 for i in stopped if not i.lacks_seller_reviews)
     blocked = len(stopped) - restorable
+    title = '📦 <b>Мои лоты</b>'
+    if query:
+        title += f'\nПоиск: «{html.escape(query)}»'
+        if not total:
+            return title + '\n\nСовпадений нет. Введите другое название или сбросьте поиск.'
     if not total:
         return '📦 <b>Мои лоты</b>\n\nНа аккаунте пока нет лотов.'
     pages = max(1, math.ceil(total / ITEMS_PER_PAGE))
     blocked_note = f' · ждут отзывов: <b>{blocked}</b>' if blocked else ''
     return (
-        '📦 <b>Мои лоты</b>\n\n'
+        f'{title}\n\n'
         f'Всего: <b>{total}</b> · в продаже: <b>{active}</b> · можно выставить: <b>{restorable}</b>{blocked_note}\n'
         f'Страница {min(page, pages - 1) + 1} из {pages}. Нажмите на лот, чтобы открыть действия.'
     )
 
 
-def items_kb(items: list, page: int) -> InlineKeyboardMarkup:
+def items_kb(items: list, page: int, query: str = '') -> InlineKeyboardMarkup:
     total = len(items)
     pages = max(1, math.ceil(total / ITEMS_PER_PAGE))
     page = max(0, min(page, pages - 1))
@@ -87,7 +92,11 @@ def items_kb(items: list, page: int) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text=f'{page + 1} / {pages}', callback_data=CX.noop),
             InlineKeyboardButton(text='▶', callback_data=calls.PduItemsGrid(page=page + 1).pack()) if page < pages - 1 else InlineKeyboardButton(text='·', callback_data=CX.noop),
         ])
-    rows.append([InlineKeyboardButton(text='🔄 Обновить', callback_data=calls.PduItemsGrid(page=page).pack())])
+    tools = [InlineKeyboardButton(text='🔎 Поиск', callback_data=calls.PduItemAct(do='search').pack()),
+             InlineKeyboardButton(text='🔄 Обновить', callback_data=calls.PduItemsGrid(page=page).pack())]
+    rows.append(tools)
+    if query:
+        rows.append([InlineKeyboardButton(text='✕ Сбросить поиск', callback_data=calls.PduItemAct(do='clear_search').pack())])
     rows.append([InlineKeyboardButton(text='⬅️ Меню', callback_data=calls.PduRootNav(to='default').pack())])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -99,7 +108,7 @@ def item_text(item, note: str | None = None) -> str:
         f'📦 <b>{name}</b>',
         '',
         f'Статус: {status_label(item.status)}',
-        f'Цена: <b>{item.price} ₽</b>' + (f' (покупатель платит {item.raw_price} ₽)' if item.raw_price and item.raw_price != item.price else ''),
+        f'Цена на витрине: <b>{item.price} ₽</b>' + (f' · исходная {item.raw_price} ₽' if item.raw_price and item.raw_price != item.price else ''),
         f'Приоритет: {html.escape(str(priority))}',
     ]
     if item.views_counter is not None:
@@ -120,6 +129,8 @@ def item_text(item, note: str | None = None) -> str:
 
 def item_kb(item, page: int = 0) -> InlineKeyboardMarkup:
     rows = []
+    if getattr(item, 'is_editable', False):
+        rows.append([InlineKeyboardButton(text='🏷 Цена и скидка', callback_data=calls.PduItemAct(do='price').pack())])
     if item.status in PUBLISHABLE_STAGES and not item.lacks_seller_reviews:
         rows.append([InlineKeyboardButton(text='♻️ Выставить на продажу', callback_data=calls.PduItemAct(do='tiers').pack())])
     elif item.status in BOOSTABLE_STAGES:
@@ -139,6 +150,14 @@ def item_kb(item, page: int = 0) -> InlineKeyboardMarkup:
         InlineKeyboardButton(text='⬅️ К лотам', callback_data=calls.PduItemsGrid(page=page).pack()),
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def price_kb(item_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f'−{p}%', callback_data=calls.PduItemAct(do=f'discount_{p}').pack())
+         for p in (5, 10, 20)],
+        [InlineKeyboardButton(text='⬅️ К лоту', callback_data=calls.PduItemOpen(id=item_id).pack())],
+    ])
 
 
 def tiers_text(item, tiers: list) -> str:

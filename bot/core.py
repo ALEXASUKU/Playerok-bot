@@ -206,14 +206,21 @@ class MarketBridge:
         self.saved_items          = db.get('saved_items')
         self.latest_events_times  = db.get('latest_events_times')
         self.stats                = counters()
-        self.account = self.bot_account = Conn(
+        conn = Conn(
             token=self.config['account'].get('token') or None,
             cookies=self.config['account'].get('cookies') or None,
             ddg5=self.config['account'].get('ddg5') or '',
             user_agent=self.config['account'].get('user_agent') or '',
             requests_timeout=self.config['account'].get('timeout') or 30,
             proxy=self.config['account'].get('proxy') or None,
-        ).get()
+        )
+        try:
+            self.account = self.bot_account = conn.get()
+            if getattr(self.account, 'is_blocked', False):
+                raise PermissionError('Аккаунт заблокирован на Playerok')
+        except Exception:
+            conn.close()
+            raise
         self._thread_chat_handles:        dict[str, object]  = {}
         self._chat_msg_history:           dict[str, deque]   = {}
         self._chat_msg_history_lock       = Lock()
@@ -919,6 +926,27 @@ class MarketBridge:
             return action, confirmed
         logger.info('Лот «%s»: %s (%s, %s₽)', (item.name or '?')[:40], action, tier.name, tier.price)
         return action, self.listing_card(item.id)
+
+    def set_listing_price(self, item_id: str, expected: int, price: int) -> MyItem:
+        from lib.pricing import listing_price, quoted_price
+        quoted_price(expected, str(price))
+        with self._mutation_guard:
+            item = self.listing_card(item_id)
+            if not item.is_editable:
+                raise ValueError('Playerok сейчас запрещает редактировать этот лот.')
+            if listing_price(item) != expected:
+                raise ValueError('Цена уже изменилась. Откройте лот и рассчитайте скидку заново.')
+            try:
+                self.account.edit_listing(item_id, price=price)
+            except MutationOutcomeUnknown:
+                updated = self.listing_card(item_id)
+                if listing_price(updated) == price:
+                    return updated
+                raise
+            updated = self.listing_card(item_id)
+            if listing_price(updated) != price:
+                raise ValueError('Новая цена пока не подтверждена. Проверьте объявление на Playerok.')
+            return updated
 
     def set_keep_in_sale(self, item_id: str, value: bool) -> MyItem:
         card = self.listing_card(item_id)

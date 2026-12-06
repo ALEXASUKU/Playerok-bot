@@ -1,0 +1,16 @@
+[Unit]
+Description=Velqo Telegram panel for Playerok
+
+[Service]
+Type=simple
+WorkingDirectory=%h/velqo
+ExecStart="%h/velqo/.venv/bin/python" -u main.py --service
+Environment=PYTHONUTF8=1
+UMask=0077
+Restart=on-failure
+RestartSec=45
+RestartPreventExitStatus=78
+TimeoutStopSec=45
+
+[Install]
+WantedBy=default.target

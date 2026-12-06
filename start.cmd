@@ -6,7 +6,7 @@ chcp 65001 >nul
 set "PYTHONUTF8=1"
 set "CXH_LAUNCHER=bat"
 if not exist ".venv\Scripts\python.exe" (
-    echo Run install.cmd first.
+    echo Сначала запустите install.cmd из папки Velqo.
     exit /b 1
 )
 :run

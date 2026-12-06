@@ -300,24 +300,20 @@ def _date_folder_valid(name: str) -> bool:
 def setup_logging(log_file: str | None = None) -> logging.Logger:
     class ConsoleFormatter(logging.Formatter):
         def format(self, record: logging.LogRecord) -> str:
-            ts    = datetime.fromtimestamp(record.created).strftime(_LOG_DATEFMT)
+            ts    = datetime.fromtimestamp(record.created).strftime('%H:%M:%S')
             level = record.levelname
-            loc   = f'[{record.filename}.{record.funcName}:{record.lineno}]'
             msg   = record.getMessage()
             exc   = ''
             if record.exc_info:
                 exc = '\n' + f'{Fore.LIGHTBLACK_EX}{self.formatException(record.exc_info)}{Fore.RESET}'
-            bar   = f'{C_DIM} | {Fore.RESET}'
             lc    = _LEVEL_COLORS.get(level, Fore.WHITE)
-            head  = (
-                f'{_C_LOG_TIME}[{ts}]{Fore.RESET}{bar}'
-                f'{lc}{level}{Fore.RESET}{bar}'
-                f'{_C_LOG_LOC}{loc}{Fore.RESET}{bar}'
-            )
+            head = f'{_C_LOG_TIME}{ts}{Fore.RESET}  '
+            if record.levelno >= logging.WARNING:
+                head += f'{lc}{level}{Fore.RESET}  '
             body_lines = [s for s in msg.split('\n') if s != '']
             if not body_lines:
                 return head + f'{Fore.WHITE}{msg}{Fore.RESET}' + exc
-            return '\n'.join(head + f'{Fore.WHITE}{s}{Fore.RESET}' for s in body_lines) + exc
+            return head + ('\n' + ' ' * 10).join(body_lines) + exc
 
     class FileFormatter(logging.Formatter):
         def __init__(self) -> None:
@@ -383,17 +379,31 @@ def draw_box(title: str, rows: list, w: int = 0, *, lead: str = '', trail: str =
     (log or logging.getLogger('pl.ui')).info(lead + '\n'.join(lines) + trail)
 
 
+def session_command() -> str:
+    return 'playerok-session.cmd' if sys.platform == 'win32' else '.venv/bin/python -m lib.session'
+
+
+def print_banner(version: str) -> None:
+    wordmark = (
+        '██   ██  █████  ██      ████   ████',
+        '██   ██  ██     ██     ██  ██ ██  ██',
+        ' ██ ██   ████   ██     ██  ██ ██  ██',
+        '  ███    ██     ██     ██ ▄██ ██  ██',
+        '   █     █████  █████   ███ ▀  ████',
+    )
+    for line in wordmark:
+        print(f'  {C_HIGHLIGHT}{line}{Fore.RESET}')
+    print(f'\n  Velqo {version}  ·  Панель продавца Playerok')
+    print(f'  {C_DIM}/menu — управление в Telegram   Ctrl+C — выход{Fore.RESET}\n')
+
+
 def setup_prompt(step: int, total: int, title: str, description: list[str], example: str = '') -> str:
-    chunks = [f'[{step}/{total}] {title}']
-    chunks.extend(ln.strip() for ln in description if ln.strip())
-    text = ' · '.join(chunks)
+    print(f'\n  {C_HIGHLIGHT}[{step}/{total}]{Fore.RESET}  {Style.BRIGHT}{title}{Style.RESET_ALL}')
+    for line in description:
+        print(f'         {line}')
     if example:
-        text = f'{text} · Пример: {example}'
-    logger.info(text)
-    if title in ('Токен бота Telegram', 'Пароль панели управления') or title.startswith('Прокси'):
-        from getpass import getpass
-        return getpass('> ').strip()
-    return input('> ').strip()
+        print(f'         Пример: {example}')
+    return input('      >  ').strip()
 
 
 def _packaging_available() -> bool:
@@ -705,10 +715,10 @@ def ascii_safe_ca_bundle() -> str:
     return src
 
 
-def build_account_conn():
+def build_account_conn(account=None):
     from pok.conn import Conn
     from lib.cfg import AppConf
-    c = AppConf.read('config')['account']
+    c = AppConf.read('config')['account'] if account is None else account
     return Conn(
         token=c.get('token') or None,
         cookies=c.get('cookies') or None,

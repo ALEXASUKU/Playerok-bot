@@ -1,10 +1,13 @@
 import asyncio
 import html
+import secrets
 from logging import getLogger
 
-from aiogram import Router
+from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import CallbackQuery, Message
+from lib.pricing import listing_price, quoted_price
 
 from . import keys as calls
 from . import ui as templ
@@ -16,6 +19,15 @@ from pok.transport import MutationOutcomeUnknown
 logger = getLogger('cxh.ctrl')
 router = Router(name='items')
 _PAID_IN_FLIGHT: set[str] = set()
+
+
+class PriceInput(StatesGroup):
+    value = State()
+    confirm = State()
+
+
+class ItemSearch(StatesGroup):
+    name = State()
 
 
 def _engine():
@@ -53,20 +65,46 @@ async def _fail(callback: CallbackQuery, state: FSMContext, exc: Exception, item
 async def _open_item(callback: CallbackQuery, state: FSMContext, item_id: str, note: str | None = None) -> None:
     item = await asyncio.to_thread(_engine().listing_card, item_id)
     data = await state.get_data()
-    await state.update_data(item_id=item.id, item_tiers=None, item_tier=None)
+    await state.set_state(None)
+    await state.update_data(item_id=item.id, item_tiers=None, item_tier=None, price_quote=None)
     await _show(callback, state, items_ui.item_text(item, note), items_ui.item_kb(item, data.get('items_page', 0)))
+
+
+async def _show_grid(message, state, page, callback=None, note=''):
+    await state.set_state(None)
+    data = await state.get_data()
+    query = data.get('items_query') or ''
+    try:
+        items = items_ui.sort_items(await asyncio.to_thread(_engine().my_items))
+    except Exception as exc:
+        if callback:
+            return await _fail(callback, state, exc)
+        return await message.answer('Не удалось загрузить лоты. Проверьте подключение через /status.')
+    if query:
+        items = [item for item in items if query.casefold() in (item.name or '').casefold()]
+    page = min(max(0, page), max(0, len(items) - 1) // items_ui.ITEMS_PER_PAGE)
+    await state.update_data(items_page=page, item_id=None, price_quote=None)
+    text = note + items_ui.items_text(items, page, query)
+    kb = items_ui.items_kb(items, page, query)
+    if callback:
+        return await _show(callback, state, text, kb)
+    shown = await emit_overlay(state=state, message=message, text=text, reply_markup=kb)
+    if shown:
+        await state.update_data(item_message_id=shown.message_id)
 
 
 @router.callback_query(calls.PduItemsGrid.filter())
 async def on_items_grid(callback: CallbackQuery, callback_data: calls.PduItemsGrid, state: FSMContext):
-    await state.set_state(None)
-    try:
-        items = items_ui.sort_items(await asyncio.to_thread(_engine().my_items))
-    except Exception as exc:
-        return await _fail(callback, state, exc)
-    page = max(0, callback_data.page)
-    await state.update_data(items_page=page)
-    await _show(callback, state, items_ui.items_text(items, page), items_ui.items_kb(items, page))
+    await _show_grid(callback.message, state, callback_data.page, callback)
+
+
+@router.message(ItemSearch.name, F.text, ~F.text.startswith('/'))
+async def on_search_text(message: Message, state: FSMContext):
+    query = message.text.strip()
+    if not 1 <= len(query) <= 80:
+        return await message.answer('Введите от 1 до 80 символов из названия.')
+    await state.update_data(items_query=query)
+    await _show_grid(message, state, 0)
 
 
 @router.callback_query(calls.PduItemOpen.filter())
@@ -112,17 +150,86 @@ async def on_item_obtain(callback: CallbackQuery, callback_data: calls.PduItemOb
     await _show(callback, state, f'📄 Создать черновик-копию со способом получения «{name}»?', items_ui.yes_no_kb('clone_go', item_id))
 
 
+async def _price_preview(message, state, entry, callback=None):
+    data = await state.get_data()
+    item_id = data.get('item_id')
+    if not item_id or not data.get('price_base'):
+        await state.set_state(None)
+        return await message.answer('Откройте «Мои лоты» и выберите объявление.')
+    base = data['price_base']
+    try:
+        price = quoted_price(base, entry)
+    except ValueError as exc:
+        if callback:
+            return await callback.answer(str(exc), show_alert=True)
+        return await message.answer(str(exc))
+    nonce = secrets.token_hex(6)
+    delta = price - base
+    text = (f'🏷 <b>{html.escape(data["price_name"])}</b>\n\n'
+            f'Было: {base} ₽\nСтанет: <b>{price} ₽</b>\nИзменение: {delta:+d} ₽\n\nСохранить цену на Playerok?')
+    await state.update_data(price_quote=dict(id=item_id, nonce=nonce, base=base, price=price))
+    await state.set_state(PriceInput.confirm)
+    kb = items_ui.yes_no_kb('price_ok_' + nonce, item_id)
+    if callback:
+        return await _show(callback, state, text, kb)
+    shown = await emit_overlay(state=state, message=message, text=text, reply_markup=kb)
+    if shown:
+        await state.update_data(item_message_id=shown.message_id)
+
+
+@router.message(PriceInput.value, F.text, ~F.text.startswith('/'))
+async def on_price_text(message: Message, state: FSMContext):
+    await _price_preview(message, state, message.text)
+
+
 @router.callback_query(calls.PduItemAct.filter())
 async def on_item_action(callback: CallbackQuery, callback_data: calls.PduItemAct, state: FSMContext):
     data = await state.get_data()
     if await _stale(callback, data):
         return
+    action = callback_data.do
+    if action == 'search':
+        await state.set_state(ItemSearch.name)
+        return await _show(callback, state, '🔎 <b>Поиск лота</b>\n\nВведите часть названия.',
+                           templ.fac_023(calls.PduItemsGrid(page=data.get('items_page', 0)).pack()))
+    if action == 'clear_search':
+        await state.update_data(items_query='')
+        return await _show_grid(callback.message, state, 0, callback)
     item_id = data.get('item_id')
     if not item_id:
         return await callback.answer('Откройте лот заново', show_alert=True)
-    action = callback_data.do
     try:
         engine = _engine()
+        if action == 'price':
+            item = await asyncio.to_thread(engine.listing_card, item_id)
+            if not item.is_editable:
+                return await callback.answer('Редактирование недоступно', show_alert=True)
+            base = listing_price(item)
+            await state.update_data(price_base=base, price_name=item.name or 'Объявление', price_quote=None)
+            await state.set_state(PriceInput.value)
+            return await _show(callback, state, f'🏷 <b>{html.escape(item.name or "Объявление")}</b>\n\n'
+                               f'Исходная цена: <b>{base} ₽</b>\nВыберите скидку или напишите новую цену '
+                               'в рублях (850) либо свой процент (-15%).', items_ui.price_kb(item_id))
+        if action in ('discount_5', 'discount_10', 'discount_20'):
+            if await state.get_state() != PriceInput.value.state:
+                return await callback.answer('Откройте «Цена и скидка» заново', show_alert=True)
+            return await _price_preview(callback.message, state, action.split('_')[1] + '%', callback)
+        if action.startswith('price_ok_'):
+            quote = data.get('price_quote')
+            if (await state.get_state() != PriceInput.confirm.state or not quote
+                    or quote['id'] != item_id or action != 'price_ok_' + quote['nonce']):
+                return await callback.answer('Этот расчёт устарел', show_alert=True)
+            if item_id in _PAID_IN_FLIGHT:
+                return await callback.answer('Цена уже сохраняется', show_alert=True)
+            _PAID_IN_FLIGHT.add(item_id)
+            try:
+                await state.update_data(price_quote=None)
+                await state.set_state(None)
+                updated = await asyncio.to_thread(engine.set_listing_price, item_id, quote['base'], quote['price'])
+                return await _show(callback, state, items_ui.item_text(updated, '✅ Цена сохранена.'),
+                                   items_ui.item_kb(updated, data.get('items_page', 0)))
+            finally:
+                _PAID_IN_FLIGHT.discard(item_id)
         if action == 'delivery':
             from .states import PduFulfillGrp
             item = await asyncio.to_thread(engine.listing_card, item_id)
@@ -185,10 +292,7 @@ async def on_item_action(callback: CallbackQuery, callback_data: calls.PduItemAc
             return await _show(callback, state, '🗑 Удалить лот с Playerok? Отменить нельзя.', items_ui.yes_no_kb('remove_go', item_id))
         if action == 'remove_go':
             await asyncio.to_thread(engine.remove_listing, item_id)
-            await state.update_data(item_id=None)
-            items = items_ui.sort_items(await asyncio.to_thread(engine.my_items))
-            page = data.get('items_page', 0)
-            return await _show(callback, state, '✅ Лот удалён.\n\n' + items_ui.items_text(items, page), items_ui.items_kb(items, page))
+            return await _show_grid(callback.message, state, data.get('items_page', 0), callback, '✅ Лот удалён.\n\n')
         if action == 'unlock':
             engine.reset_listing_lock(item_id)
             return await _open_item(callback, state, item_id, '🔓 Блокировка снята.')
