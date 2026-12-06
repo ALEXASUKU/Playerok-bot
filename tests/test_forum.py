@@ -1,11 +1,18 @@
 import asyncio
 from copy import deepcopy
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
+
+from aiogram.types import Chat, Message, Update
 
 from ctrl import forum
 from pok.defs import RoomKind
 from pok.gql import chat_message
+from tests import test_panel_smoke as smoke
+
+
+smoke_panel = smoke.smoke_panel
 
 
 def test_import_and_outbound_deduplicate_across_restarts(monkeypatch):
@@ -81,3 +88,25 @@ def test_forum_bind_points_unregistered_user_to_private_login(monkeypatch):
     asyncio.run(forum.forum_bind(message))
     assert '@example_bot' in bot.send_message.call_args.kwargs['text']
     bot.get_chat_member.assert_not_called()
+
+
+def test_group_bind_reaches_router_but_group_admin_panel_stays_private(smoke_panel, monkeypatch):
+    instance, session = smoke_panel
+    result = SimpleNamespace(chats=[], page_info=None)
+    account = SimpleNamespace(id='shop', load_chats=Mock(return_value=result))
+    monkeypatch.setattr(forum, '_engine', lambda: SimpleNamespace(account=account))
+    member = AsyncMock(side_effect=[SimpleNamespace(status='creator'), SimpleNamespace(can_manage_topics=True)])
+    monkeypatch.setattr(instance.bot, 'get_chat_member', member)
+    group = Chat(id=-100335, type='supergroup', is_forum=True)
+
+    async def run():
+        for update_id, text in enumerate(('/start', '/forum_bind@smoke_bot', '/logs'), 77):
+            message = Message(message_id=update_id, date=datetime.now(timezone.utc), chat=group,
+                              from_user=smoke.user(), text=text)
+            await instance.dp.feed_update(instance.bot, Update(update_id=update_id, message=message))
+
+    asyncio.run(run())
+    assert instance.forum.group('shop') == group.id
+    assert member.await_count == 2
+    assert session.calls.count('SendMessage') == 2
+    assert any('Группа привязана' in text for text in session.texts)

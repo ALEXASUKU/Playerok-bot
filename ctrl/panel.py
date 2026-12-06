@@ -50,7 +50,9 @@ class _TgRawUpdateMiddleware(BaseMiddleware):
         if isinstance(event, Update):
             incoming = event.message or (event.callback_query.message if event.callback_query else None)
             if incoming is not None and incoming.chat.type != 'private':
-                return
+                from .forum import handles_group_message
+                if event.message is None or not handles_group_message(event.message):
+                    return
             panel = get_panel()
             if panel is not None:
                 panel._last_update_at = time.monotonic()

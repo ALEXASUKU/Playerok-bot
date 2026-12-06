@@ -17,6 +17,7 @@ from pok.transport import MutationOutcomeUnknown
 router = Router(name='forum')
 router.message.filter(F.chat.type.in_({'group', 'supergroup'}))
 logger = getLogger('cxh.forum')
+FORUM_COMMANDS = {'/forum_bind', '/forum_sync', '/forum_unbind'}
 
 
 def _engine():
@@ -39,6 +40,15 @@ def _admin(message):
 def _bound_group(message: Message) -> bool:
     forum = _forum()
     return bool(forum and forum.state.get('active') and forum.state.get('group') == message.chat.id)
+
+
+def handles_group_message(message: Message) -> bool:
+    if message.chat.type not in ('group', 'supergroup'):
+        return False
+    words = (message.text or '').split(maxsplit=1)
+    if words and words[0].partition('@')[0] in FORUM_COMMANDS:
+        return True
+    return _bound_group(message)
 
 
 def _topic_name(room, seller_id):
