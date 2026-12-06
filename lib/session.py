@@ -4,8 +4,9 @@ from .util import build_account_conn, token_ok
 
 def replace_session() -> int:
     print('Velqo  /  Подключение магазина\n')
-    print('Войдите в свой магазин на playerok.com. Откройте F12 → Application → Cookies.')
-    print('Скопируйте Value у cookie token для playerok.com. Введённые символы видны в этом окне.')
+    print('Войдите в свой магазин на playerok.com. На этой вкладке откройте расширение Cookie-Editor.')
+    print('Найдите запись token и скопируйте её Value целиком. Ввод виден в этом окне.')
+    print('Ссылка на расширение и инструкция — в README, раздел «Где взять токен сессии Playerok».')
     token = input('  Новый токен (Enter — отмена) > ').strip()
     if not token:
         return 0

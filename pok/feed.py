@@ -593,6 +593,9 @@ class Feed:
                     if reconnected:
                         self._recover_missed.set()
                         self._possible_new_chat.set()
+                        self.logger.info('Playerok: канал событий восстановлен. Проверяю последние чаты.')
+                    else:
+                        self.logger.info('Playerok: канал событий подключён.')
             else:
                 updated_user = payload_data.get('userUpdated')
                 if isinstance(updated_user, dict):

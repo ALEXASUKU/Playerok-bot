@@ -158,14 +158,17 @@ def test_user_update_without_unread_counter_is_ignored():
     assert not feed._possible_new_chat.is_set()
 
 
-def test_reconnect_ack_requests_missed_order_recovery():
+def test_reconnect_ack_requests_missed_order_recovery(caplog):
     feed = Feed(SimpleNamespace(id="user"))
+    caplog.set_level("INFO", logger=feed.logger.name)
     feed.ws = Mock()
     feed.process_ws_message(json.dumps({"type": "connection_ack"}))
     assert not feed._recover_missed.is_set()
+    assert "канал событий подключён" in caplog.text
     feed._last_disconnect_at = 1.0
     feed.process_ws_message(json.dumps({"type": "connection_ack"}))
     assert feed._recover_missed.is_set() and feed._possible_new_chat.is_set()
+    assert "канал событий восстановлен" in caplog.text
 
 
 def test_recovery_skips_orders_before_start_and_already_processed():

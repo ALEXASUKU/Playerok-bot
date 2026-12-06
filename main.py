@@ -205,8 +205,8 @@ class CXHBot:
 
         while not config['account'].get('cookies') and not config['account'].get('token'):
             val = ask_step('Токен сессии Playerok', [
-                'Войдите на playerok.com в Chrome или Edge и нажмите F12.',
-                'Application → Cookies → https://playerok.com → token. Скопируйте поле Value.',
+                'Войдите в свой магазин на playerok.com. На этой вкладке откройте расширение Cookie-Editor.',
+                'Найдите запись token и скопируйте поле Value целиком. Ссылка на расширение есть в README.',
             ])
             if not ut.token_ok(val):
                 step -= 1
