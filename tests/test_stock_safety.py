@@ -76,6 +76,15 @@ def test_panel_reads_and_writes_stock_under_shared_lock(store):
     assert store.rules[0]["goods"] == ["KEY-A", "KEY-C"]
 
 
+def test_listing_binding_overrides_phrase_and_survives_rename(store):
+    store.rules.append({"item_id": "listing-1", "keyphrases": ["Steam"], "piece": True, "goods": ["BOUND"]})
+    engine = object.__new__(core.MarketBridge)
+    engine._delivery_lock = DELIVERY_LOCK
+    assert engine._take_delivery("Новое название", "listing-1")[1] == ["BOUND"]
+    assert engine._empty_stock("Steam", "listing-1")
+    assert engine._take_delivery("Steam", "listing-2")[1] == ["KEY-A"]
+
+
 def test_rule_delete_refuses_when_rule_was_replaced(store):
     state = make_state(auto_delivery_index=0, auto_delivery_keys=["Robux"])
     callback = make_callback()

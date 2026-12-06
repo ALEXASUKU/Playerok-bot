@@ -102,6 +102,18 @@ class PduLogChatScroll(CallbackData, prefix='cxLc'):
     page: int = 0
 
 
+class PduMarketList(CallbackData, prefix='cxMl'):
+    section: str
+    selected: str = 'all'
+    page: int = 0
+
+
+class PduMarketCard(CallbackData, prefix='cxMc'):
+    section: str
+    ref: str
+    page: int = 0
+
+
 class PduReviveAllowDrop(CallbackData, prefix='cxDRi'):
     index: int
     tag: str = ''

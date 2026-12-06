@@ -754,7 +754,7 @@ class MarketBridge:
             if current.status != ListingStage.APPROVED or current.priority != BoostLevel.PREMIUM:
                 return 'skip_priority'
             tiers = self.account.load_boost_tiers(current.id, self._price_of(current))
-            if self._empty_stock(current.name):
+            if self._empty_stock(current.name, current.id):
                 return 'skip_stock'
             premium = sorted((t for t in tiers if t and t.type == BoostLevel.PREMIUM), key=lambda t: t.price or 0)
             if not premium:
@@ -855,7 +855,7 @@ class MarketBridge:
                 return 'skip_load'
             if current.status not in PUBLISHABLE_STAGES:
                 return 'already_active' if current.status in BOOSTABLE_STAGES else 'skip_status'
-            if self._empty_stock(current.name):
+            if self._empty_stock(current.name, current.id):
                 return 'skip_stock'
             if current.lacks_seller_reviews:
                 logger.info('%s«%s»%s пропущен: нужно %s отзывов, у аккаунта %s', C_DIM, short, Fore.RESET,
@@ -1395,6 +1395,12 @@ class MarketBridge:
             return
         is_support = event.chat.id in (self.account.system_chat_id, self.account.support_chat_id)
         sender = _uname(event.message.user)
+        if not is_support and event.chat.type == RoomKind.PM:
+            panel, loop = _get_panel(), _get_panel_loop()
+            forum = getattr(panel, 'forum', None)
+            if forum and loop and forum.group(self.account.id):
+                from ctrl.forum import relay
+                asyncio.run_coroutine_threadsafe(relay(forum, self.account.id, event.chat, event.message), loop)
         if not is_support and self._blocked(sender):
             return
         if self._alert_on('system' if is_support else 'message'):
@@ -1562,20 +1568,20 @@ class MarketBridge:
         mine = isinstance(current.item, MyItem) or _uid(getattr(current.item, 'user', None)) == self.account.id
         return current, bool(status_ok and mine)
 
-    def _empty_stock(self, name: str) -> bool:
+    def _empty_stock(self, name: str, item_id: str | None = None) -> bool:
         with DELIVERY_LOCK:
             rules = cfg.read('auto_deliveries') or []
-            index = best_rule_index(name, rules)
+            index = best_rule_index(name, rules, item_id=item_id)
             if index is None:
                 return False
             rule = rules[index]
             remaining = sum(bool(str(g).strip()) for g in rule.get('goods') or [])
             return rule.get('piece', True) and remaining < rule.get('units', 1)
 
-    def _take_delivery(self, item_name: str) -> tuple[dict | None, list[str] | None, int]:
+    def _take_delivery(self, item_name: str, item_id: str | None = None) -> tuple[dict | None, list[str] | None, int]:
         with self._delivery_lock:
             rules = cfg.read('auto_deliveries') or []
-            index = best_rule_index(item_name, rules)
+            index = best_rule_index(item_name, rules, item_id=item_id)
             if index is None:
                 return None, None, 0
             rule = rules[index]
@@ -1609,7 +1615,13 @@ class MarketBridge:
     def _return_delivery(self, rule: dict, goods: list[str]) -> None:
         with self._delivery_lock:
             rules = cfg.read('auto_deliveries') or []
-            target = next((r for r in rules if r.get('keyphrases') == rule.get('keyphrases') and r.get('piece', True)), None)
+            def same_delivery(candidate):
+                if not candidate.get('piece', True) or candidate.get('item_id') != rule.get('item_id'):
+                    return False
+                if rule.get('rule_id'):
+                    return candidate.get('rule_id') == rule['rule_id']
+                return bool(rule.get('item_id')) or candidate.get('keyphrases') == rule.get('keyphrases')
+            target = next((r for r in rules if same_delivery(r)), None)
             if target is None:
                 where = self._stash_lost_good(rule, '\n'.join(goods))
                 logger.error('Не удалось вернуть товар в автовыдачу: правило удалено. Товар сохранён в %s', where)
@@ -1624,7 +1636,7 @@ class MarketBridge:
 
     def _deliver(self, deal: ItemDeal, chat_id: str) -> str:
         item_name = _iname(deal.item)
-        rule, good, left = self._take_delivery(item_name)
+        rule, good, left = self._take_delivery(item_name, getattr(deal.item, 'id', None))
         if rule is None:
             return 'no_rule'
         buyer = _uname(deal.user)

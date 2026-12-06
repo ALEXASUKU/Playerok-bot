@@ -29,7 +29,8 @@ def _same_rule(rules, index, data: dict) -> bool:
     if not valid_index(rules, index):
         return False
     expected = data.get('auto_delivery_keys')
-    return expected is None or rules[index].get('keyphrases') == expected
+    return (expected is None or rules[index].get('keyphrases') == expected) and (
+        'auto_delivery_item_id' not in data or rules[index].get('item_id') == data['auto_delivery_item_id'])
 
 logger = getLogger('pl.ctrl')
 router = Router()
@@ -95,12 +96,14 @@ async def on_cmd_bundle(message: types.Message, state: FSMContext):
         return await message.answer('Укажите размер комплекта и точную фразу правила. Пример /bundle 3 Набор ключей')
     with DELIVERY_LOCK:
         rules = cfg.read('auto_deliveries') or []
-        matches = [r for r in rules if r.get('piece', True) and
-                   parts[2].casefold() in {p.casefold() for p in clean_phrases(r.get('keyphrases'))}]
+        target = parts[2].strip().casefold()
+        matches = [r for r in rules if r.get('piece', True) and (
+            target == str(r.get('item_id', '')).casefold() if r.get('item_id') else
+            target in {p.casefold() for p in clean_phrases(r.get('keyphrases'))})]
         if len(matches) == 1:
             matches[0]['units'] = units
             cfg.write('auto_deliveries', rules)
-    result = f'За одну сделку будет выдано {units} шт.' if len(matches) == 1 else 'Нужна фраза одного поштучного правила.'
+    result = f'За одну сделку будет выдано {units} шт.' if len(matches) == 1 else 'Укажите фразу правила или ID привязанного лота.'
     await message.answer(result)
 
 

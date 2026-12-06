@@ -231,13 +231,21 @@ async def on_item_action(callback: CallbackQuery, callback_data: calls.PduItemAc
             finally:
                 _PAID_IN_FLIGHT.discard(item_id)
         if action == 'delivery':
+            from lib.cfg import AppConf
+            from .actions import hx_002
             from .states import PduFulfillGrp
             item = await asyncio.to_thread(engine.listing_card, item_id)
+            rules = AppConf.read('auto_deliveries') or []
+            existing = next((i for i, rule in enumerate(rules) if rule.get('item_id') == item.id), None)
+            if existing is not None:
+                return await hx_002(callback, calls.PduFulfillOpen(index=existing), state)
             if not (item.name or '').strip():
                 return await callback.answer('У лота нет названия', show_alert=True)
-            await state.update_data(new_auto_delivery_keyphrases=[item.name], last_page=0)
+            await state.update_data(new_auto_delivery_keyphrases=[item.name], new_auto_delivery_item_id=item.id,
+                                    new_auto_delivery_piece=None, new_auto_delivery_message=None,
+                                    new_auto_delivery_goods=None, last_page=0)
             await state.set_state(PduFulfillGrp.pdu_ff_piece_edit)
-            return await _show(callback, state, templ.fac_093(f'Правило по названию «{html.escape(item.name)}». Выберите тип выдачи.'), templ.fac_095(0))
+            return await _show(callback, state, templ.fac_093(f'Выдача только для лота «{html.escape(item.name)}». Выберите тип.'), templ.fac_095(0))
         if action == 'tiers':
             item = await asyncio.to_thread(engine.listing_card, item_id)
             tiers = await asyncio.to_thread(engine.listing_tiers, item)

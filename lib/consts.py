@@ -1,6 +1,6 @@
 from colorama import Fore
 
-BUILD = '1.1.2'
+BUILD = '1.2.0'
 VERSION = BUILD
 ACCENT_COLOR = Fore.CYAN
 C_PRIMARY   = Fore.CYAN

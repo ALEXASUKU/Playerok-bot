@@ -5,6 +5,7 @@ from logging import getLogger
 import asyncio
 import os
 import html
+from uuid import uuid4
 
 from lib.cfg import AppConf as cfg
 from lib.stock import DELIVERY_LOCK, find_good
@@ -58,7 +59,8 @@ def _same_rule(rules, index, data: dict) -> bool:
     if not _valid_index(rules, index):
         return False
     expected = data.get('auto_delivery_keys')
-    return expected is None or rules[index].get('keyphrases') == expected
+    return (expected is None or rules[index].get('keyphrases') == expected) and (
+        'auto_delivery_item_id' not in data or rules[index].get('item_id') == data['auto_delivery_item_id'])
 
 
 def _same_surface(data: dict, key: str, callback: CallbackQuery) -> bool:
@@ -508,7 +510,8 @@ async def hx_002(callback: CallbackQuery, callback_data: calls.PduFulfillOpen, s
     if not _valid_index(rules, index):
         data = await state.get_data()
         return await hx_001(callback, calls.PduFulfillGrid(page=data.get('last_page', 0)), state)
-    await state.update_data(auto_delivery_index=index, auto_delivery_keys=rules[index].get('keyphrases'))
+    await state.update_data(auto_delivery_index=index, auto_delivery_keys=rules[index].get('keyphrases'),
+                            auto_delivery_item_id=rules[index].get('item_id'))
     data = await state.get_data()
     last_page = data.get('last_page', 0)
     await emit_overlay(state=state, message=callback.message, text=templ.fac_077(index), reply_markup=templ.fac_076(index, last_page), callback=callback)
@@ -706,6 +709,8 @@ async def hx_028(callback: CallbackQuery, state: FSMContext):
 async def hx_038(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     last_page = data.get('last_page', 0)
+    await state.update_data(new_auto_delivery_item_id=None, new_auto_delivery_keyphrases=None,
+                            new_auto_delivery_piece=None, new_auto_delivery_message=None, new_auto_delivery_goods=None)
     await state.set_state(states.PduFulfillGrp.pdu_ff_keys_new)
     await emit_overlay(state=state, message=callback.message, text=templ.fac_093(f'🔑 Введите <b>часть названия товара</b>, при покупке которого бот должен автоматически отправить содержимое.\n\nЕсли нужно несколько вариантов — перечислите через запятую. Выдача срабатывает, если название товара в сделке содержит <b>хотя бы одну</b> из фраз.\n\nНапример: <code>Звёзды Telegram, 100 звёзд</code>'), reply_markup=templ.fac_023(calls.PduFulfillGrid(page=last_page).pack()))
 
@@ -1676,12 +1681,25 @@ async def hx_000(callback: CallbackQuery, state: FSMContext):
         piece = data.get('new_auto_delivery_piece')
         message = data.get('new_auto_delivery_message')
         goods = data.get('new_auto_delivery_goods')
+        item_id = data.get('new_auto_delivery_item_id')
         if not keyphrases or piece is None or (piece is True and (not goods)) or (piece is False and (not message)):
             return await hx_001(callback, calls.PduFulfillGrid(page=last_page), state)
         with DELIVERY_LOCK:
             auto_deliveries = cfg.read('auto_deliveries')
-            auto_deliveries.append({'piece': piece, 'keyphrases': keyphrases, 'message': message.splitlines() if message and (not piece) else [], 'goods': goods if goods and piece else []})
-            cfg.write('auto_deliveries', auto_deliveries)
+            exists = bool(item_id and any(rule.get('item_id') == item_id for rule in auto_deliveries))
+            if not exists:
+                rule = {'piece': piece, 'keyphrases': keyphrases, 'message': message.splitlines() if not piece else [],
+                        'goods': goods if piece else []}
+                if item_id:
+                    rule['item_id'] = item_id
+                    rule['rule_id'] = uuid4().hex
+                auto_deliveries.append(rule)
+                cfg.write('auto_deliveries', auto_deliveries)
+        await state.update_data(new_auto_delivery_keyphrases=None, new_auto_delivery_item_id=None,
+                                new_auto_delivery_piece=None, new_auto_delivery_message=None, new_auto_delivery_goods=None)
+        if exists:
+            return await emit_overlay(state=state, message=callback.message, text=templ.fac_093('Для этого лота уже есть правило.'),
+                                      reply_markup=templ.fac_023(calls.PduFulfillGrid(page=last_page).pack()), callback=callback)
         await emit_overlay(state=state, message=callback.message, text=templ.fac_093(f'✅ <b>Авто-выдача</b> была успешно добавлена'), reply_markup=templ.fac_023(calls.PduFulfillGrid(page=last_page).pack()))
     except Exception as e:
         await emit_overlay(state=state, message=callback.message, text=templ.fac_093(e), reply_markup=templ.fac_023(calls.PduFulfillGrid(page=last_page).pack()))

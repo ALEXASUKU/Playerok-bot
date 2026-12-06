@@ -42,10 +42,14 @@ def _title_matches_groups(name: str, groups: list | None) -> bool:
     return any(best_phrase_length(name, grp) for grp in groups if grp)
 
 
-def best_rule_index(name: str, rules: list, key: str = 'keyphrases') -> int | None:
+def best_rule_index(name: str, rules: list, key: str = 'keyphrases', *, item_id: str | None = None) -> int | None:
     best_index, best_len = None, 0
     for index, rule in enumerate(rules or []):
         if not isinstance(rule, dict):
+            continue
+        if rule.get('item_id'):
+            if rule['item_id'] == item_id:
+                return index
             continue
         length = best_phrase_length(name, rule.get(key))
         if length > best_len:

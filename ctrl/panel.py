@@ -179,6 +179,8 @@ class Panel:
         self.token = config['bot']['token']
         self.proxy = config['bot']['proxy']
         self.bot = create_telegram_bot(self.token, self.proxy)
+        from .forum import ForumBridge
+        self.forum = ForumBridge(self.bot)
         self.dp = Dispatcher()
         self.dp.update.outer_middleware(_TgRawUpdateMiddleware())
         mw = _TelegramInboundDebugMiddleware()

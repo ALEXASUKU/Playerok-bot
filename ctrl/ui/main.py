@@ -250,6 +250,10 @@ def fac_039() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text='📤 Авто-выдача', callback_data=calls.PduFulfillGrid(page=0).pack()),
         ],
         [
+            InlineKeyboardButton(text='💬 Чаты', callback_data=calls.PduMarketList(section='chats').pack()),
+            InlineKeyboardButton(text='🧾 Продажи', callback_data=calls.PduMarketList(section='sales').pack()),
+        ],
+        [
             InlineKeyboardButton(text='⚙️ Настройки', callback_data=calls.PduPrefsScope(to='index').pack()),
             InlineKeyboardButton(text='👤 Профиль', callback_data=calls.PduRootNav(to='profile').pack()),
         ],
@@ -261,7 +265,10 @@ def fac_039() -> InlineKeyboardMarkup:
             InlineKeyboardButton(text='🛠 Система', callback_data=calls.PduRootNav(to='system').pack()),
             InlineKeyboardButton(text='📡 Состояние', callback_data=calls.PduRootNav(to='health').pack()),
         ],
-        [InlineKeyboardButton(text='📖 Руководство', url='https://github.com/ALEXASUKU/Playerok-bot#readme')],
+        [
+            InlineKeyboardButton(text='⭐ Отзывы', callback_data=calls.PduMarketList(section='reviews').pack()),
+            InlineKeyboardButton(text='📖 Руководство', url='https://github.com/ALEXASUKU/Playerok-bot#readme'),
+        ],
     ])
 
 

@@ -340,6 +340,15 @@ class Conn:
         data = self._graphql("deal", {"id": deal_id, "hasSupportAccess": False, "showForbiddenImage": True})
         return item_deal(data["deal"])
 
+    def load_reviews(self, count: int = 8, rating: int | None = None,
+                     after_cursor: str | None = None) -> types.ReviewList:
+        filters = {"userId": self.id, "status": [ReviewState.APPROVED.name]}
+        if rating is not None:
+            filters["rating"] = rating
+        payload = {"pagination": {"first": count, "after": after_cursor}, "filter": filters,
+                   "hasSupportAccess": False}
+        return review_list(self._graphql("testimonials", payload)["testimonials"])
+
     def patch_deal(self, deal_id: str, new_status: DealStage) -> types.ItemDeal:
         data = self._graphql("updateDeal", {"input": {"id": deal_id, "status": new_status.name}, "showForbiddenImage": True})
         return item_deal(data["updateDeal"])

@@ -927,7 +927,8 @@ def fac_078(page: int = 0) -> InlineKeyboardMarkup:
         kp = ', '.join(deliv.get('keyphrases', [])) or 'нет фраз'
         kp_short = kp[:28] + '…' if len(kp) > 28 else kp
         count = f"{len(deliv.get('goods', []))} шт." if piece else 'текст'
-        rows.append([InlineKeyboardButton(text=f'{kp_short}  →  {count}', callback_data=calls.PduFulfillOpen(index=index).pack())])
+        pin = '🔗 ' if deliv.get('item_id') else ''
+        rows.append([InlineKeyboardButton(text=f'{pin}{kp_short}  →  {count}', callback_data=calls.PduFulfillOpen(index=index).pack())])
     rows.append([InlineKeyboardButton(text='➕  Добавить выдачу', callback_data=CX.ad_kw_n)])
     rows += fac_010(page, total_pages, calls.PduFulfillGrid, calls.PduPrefsScope(to='index').pack(), CX.ad_pg)
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -958,8 +959,12 @@ def fac_077(index: int) -> str:
     piece = deliv.get('piece')
     kp_joined = ', '.join(deliv.get('keyphrases', []))
     keyphrases = html.escape(kp_joined) if kp_joined else '<i>фразы не заданы</i>'
+    item_id = deliv.get('item_id')
+    applies = (f'<b>Лот</b> · {keyphrases}\n<b>ID</b> · <code>{html.escape(item_id)}</code>'
+               if item_id else f'<b>Фразы в названии товара</b> · <code>{keyphrases}</code>')
     if piece:
-        content = f'<b>Количество за сделку</b> · {deliv.get("units", 1)} шт.\n<b>Остаток</b> · {len(deliv.get("goods", []))} шт.\nИзменить размер комплекта можно командой /bundle.'
+        bundle = f'<code>/bundle 3 {html.escape(item_id)}</code>' if item_id else '/bundle'
+        content = f'<b>Количество за сделку</b> · {deliv.get("units", 1)} шт.\n<b>Остаток</b> · {len(deliv.get("goods", []))} шт.\nИзменить размер комплекта можно командой {bundle}.'
     else:
         raw_msg = '\n'.join(deliv.get('message', []))
         if raw_msg:
@@ -969,7 +974,7 @@ def fac_077(index: int) -> str:
     return (
         f'📦 <b>Правило автовыдачи</b>\n\n'
         f'<b>Тип:</b> {"поштучно — каждому покупателю свой товар" if piece else "одно текстовое сообщение"}\n'
-        f'<b>Фразы в названии товара:</b> <code>{keyphrases}</code>\n\n'
+        f'{applies}\n\n'
         f'{content}'
     )
 
@@ -989,7 +994,7 @@ def fac_076(index: int, page: int = 0) -> InlineKeyboardMarkup:
     )
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=f'Тип: {"поштучно" if piece else "текст"}', callback_data=CX.ad_pc)],
-        [InlineKeyboardButton(text=f'🔑  Фразы: {kp[:32]}', callback_data=CX.ad_kw_e)],
+        *([] if deliv.get('item_id') else [[InlineKeyboardButton(text=f'🔑  Фразы: {kp[:32]}', callback_data=CX.ad_kw_e)]]),
         [content_btn],
         [InlineKeyboardButton(text='🗑  Удалить выдачу', callback_data=CX.ad_dok)],
         [InlineKeyboardButton(text='⬅️ К выдачам', callback_data=calls.PduFulfillGrid(page=page).pack())],
