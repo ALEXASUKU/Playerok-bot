@@ -60,3 +60,24 @@ def test_only_configured_admin_can_reply_and_room_id_controls_routing(monkeypatc
     user.id = 10
     asyncio.run(forum.forum_reply(message))
     engine._push.assert_called_once_with('exact-room', 'Готово', report_uncertain=True)
+
+
+def test_anonymous_bind_gets_instructions_in_general(monkeypatch):
+    bot = SimpleNamespace(send_message=AsyncMock(), get_chat_member=AsyncMock())
+    message = SimpleNamespace(chat=SimpleNamespace(id=-100), from_user=None, sender_chat=object(),
+                              bot=bot, message_thread_id=1)
+    asyncio.run(forum.forum_bind(message))
+    assert 'от своего аккаунта' in bot.send_message.call_args.kwargs['text']
+    assert bot.send_message.call_args.kwargs['message_thread_id'] is None
+    bot.get_chat_member.assert_not_called()
+
+
+def test_forum_bind_points_unregistered_user_to_private_login(monkeypatch):
+    monkeypatch.setattr(forum.AppConf, 'read', lambda _: {'bot': {'admins': [7]}})
+    bot = SimpleNamespace(send_message=AsyncMock(), get_chat_member=AsyncMock(),
+                          me=AsyncMock(return_value=SimpleNamespace(username='example_bot')))
+    message = SimpleNamespace(chat=SimpleNamespace(id=-100), from_user=SimpleNamespace(id=8, is_bot=False),
+                              sender_chat=None, bot=bot, message_thread_id=None)
+    asyncio.run(forum.forum_bind(message))
+    assert '@example_bot' in bot.send_message.call_args.kwargs['text']
+    bot.get_chat_member.assert_not_called()

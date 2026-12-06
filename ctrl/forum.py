@@ -186,13 +186,35 @@ class ForumBridge:
 
 
 async def _reply(message, text):
-    await message.bot.send_message(chat_id=message.chat.id, message_thread_id=message.message_thread_id, text=text)
+    thread = message.message_thread_id if message.message_thread_id not in (None, 1) else None
+    try:
+        await message.bot.send_message(chat_id=message.chat.id, message_thread_id=thread, text=text)
+    except TelegramBadRequest as error:
+        if thread is None or 'thread not found' not in error.message.lower():
+            raise
+        await message.bot.send_message(chat_id=message.chat.id, text=text)
+
+
+async def _check_command_user(message):
+    if message.sender_chat is not None:
+        logger.info('Команда форума получена от имени чата')
+        await _reply(message, 'Отправьте команду от своего аккаунта. Выберите свой профиль рядом со строкой ввода '
+                              'или отключите «Анонимность» в правах своего аккаунта в этой группе.')
+        return False
+    if not _admin(message):
+        logger.info('Команда форума получена без доступа к Velqo')
+        username = (await message.bot.me()).username
+        await _reply(message, f'Сначала откройте @{username} в личном чате и войдите в Velqo через /start. '
+                              'Затем повторите команду в группе.')
+        return False
+    return True
 
 
 @router.message(Command('forum_bind'))
 async def forum_bind(message: Message):
-    if not _admin(message):
+    if not await _check_command_user(message):
         return
+    logger.info('Получена команда /forum_bind')
     if not message.chat.is_forum:
         return await _reply(message, 'Включите «Темы» в настройках этой группы и повторите /forum_bind.')
     try:
@@ -227,7 +249,7 @@ async def _import(message, forum, account):
 
 @router.message(Command('forum_sync'))
 async def forum_sync(message: Message):
-    if not _admin(message):
+    if not await _check_command_user(message):
         return
     engine, forum = _engine(), _forum()
     if not engine or not forum or forum.group(engine.account.id) != message.chat.id:
@@ -237,10 +259,13 @@ async def forum_sync(message: Message):
 
 @router.message(Command('forum_unbind'))
 async def forum_unbind(message: Message):
-    if _admin(message):
-        forum = _forum()
-        if forum and await forum.unbind(message.chat.id):
-            await _reply(message, 'Связь с магазином отключена. Темы остаются в группе.')
+    if not await _check_command_user(message):
+        return
+    forum = _forum()
+    if forum and await forum.unbind(message.chat.id):
+        await _reply(message, 'Связь с магазином отключена. Темы остаются в группе.')
+    else:
+        await _reply(message, 'Эта группа пока не привязана к Velqo.')
 
 
 @router.message(F.text | F.photo, _bound_group)
