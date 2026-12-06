@@ -15,20 +15,28 @@ from tests import test_panel_smoke as smoke
 smoke_panel = smoke.smoke_panel
 
 
-def test_import_and_outbound_deduplicate_across_restarts(monkeypatch):
+def test_import_and_outbound_deduplicate_across_restarts(monkeypatch, tmp_path):
     stored = {}
     monkeypatch.setattr(forum.AppDb, 'set', lambda name, data: stored.update({name: deepcopy(data)}))
     monkeypatch.setattr(forum.AppDb, 'get', lambda name: deepcopy(stored.get(name)))
-    buyer = SimpleNamespace(id='buyer', username='buyer')
+    monkeypatch.setattr(forum.forum_history, 'DATABASE', tmp_path / 'history.sqlite3')
+    buyer = SimpleNamespace(id='buyer', username='buyer', avatar_url='https://i.playerok.com/avatar.png')
     latest = chat_message({'id': 'message-1', 'text': 'Есть в наличии?', 'user': {'id': 'buyer', 'username': 'buyer'}})
-    room = SimpleNamespace(id='room', type=RoomKind.PM, users=[buyer], last_message=latest)
+    earlier = chat_message({'id': 'message-0', 'text': 'Привет', 'user': {'id': 'buyer', 'username': 'buyer'}})
+    from pok.defs import DealFlow, DealStage
+    sale = SimpleNamespace(id='sale', direction=DealFlow.OUT, status=DealStage.PAID, has_problem=False,
+                           item=SimpleNamespace(name='Ключ Steam', price=120))
+    room = SimpleNamespace(id='room', type=RoomKind.PM, users=[buyer], deals=[sale])
     account = SimpleNamespace(id='seller', load_chats=Mock(side_effect=[
         SimpleNamespace(chats=[room], page_info=SimpleNamespace(end_cursor='p2', has_next_page=True)),
         SimpleNamespace(chats=[], page_info=None),
         SimpleNamespace(chats=[room], page_info=None),
     ]))
+    account.load_chat = Mock(return_value=room)
+    account.load_messages = Mock(return_value=SimpleNamespace(messages=[latest, earlier], page_info=None))
     bot = SimpleNamespace(create_forum_topic=AsyncMock(return_value=SimpleNamespace(message_thread_id=10)),
-                          send_message=AsyncMock())
+                          send_message=AsyncMock(), send_photo=AsyncMock(return_value=SimpleNamespace(message_id=99)),
+                          pin_chat_message=AsyncMock(), edit_message_caption=AsyncMock())
     message = SimpleNamespace(chat=SimpleNamespace(id=-100), message_thread_id=10, message_id=55)
 
     async def run():
@@ -48,6 +56,12 @@ def test_import_and_outbound_deduplicate_across_restarts(monkeypatch):
 
     asyncio.run(run())
     bot.create_forum_topic.assert_awaited_once()
+    bot.send_photo.assert_awaited_once()
+    assert 'Ключ Steam' in bot.send_photo.call_args.kwargs['caption']
+    assert bot.send_photo.call_args.kwargs['photo'] == buyer.avatar_url
+    assert 'buyer' in bot.send_message.call_args_list[0].kwargs['text']
+    assert 'Привет' in bot.send_message.call_args_list[0].kwargs['text']
+    assert 'Есть в наличии?' in bot.send_message.call_args_list[1].kwargs['text']
     assert bot.send_message.await_count == 2
     assert account.load_chats.call_args_list[1].kwargs['after_cursor'] == 'p2'
 
@@ -55,7 +69,9 @@ def test_import_and_outbound_deduplicate_across_restarts(monkeypatch):
 def test_only_configured_admin_can_reply_and_room_id_controls_routing(monkeypatch):
     monkeypatch.setattr(forum.AppConf, 'read', lambda _: {'bot': {'admins': [10]}})
     engine = SimpleNamespace(account=SimpleNamespace(id='seller'), _push=Mock(return_value=True))
-    bridge = SimpleNamespace(claim_reply=AsyncMock(return_value='exact-room'))
+    from collections import defaultdict
+    bridge = SimpleNamespace(claim_reply=AsyncMock(return_value='exact-room'),
+                             outbound=defaultdict(asyncio.Lock), record_reply=AsyncMock())
     monkeypatch.setattr(forum, '_engine', lambda: engine)
     monkeypatch.setattr(forum, '_forum', lambda: bridge)
     bot = SimpleNamespace(send_message=AsyncMock())
@@ -88,6 +104,40 @@ def test_forum_bind_points_unregistered_user_to_private_login(monkeypatch):
     asyncio.run(forum.forum_bind(message))
     assert '@example_bot' in bot.send_message.call_args.kwargs['text']
     bot.get_chat_member.assert_not_called()
+
+
+def test_service_topics_are_labeled_and_notifications_cannot_send(monkeypatch, tmp_path):
+    monkeypatch.setattr(forum.AppDb, 'set', Mock())
+    monkeypatch.setattr(forum.AppDb, 'get', lambda _: {})
+    monkeypatch.setattr(forum.forum_history, 'DATABASE', tmp_path / 'history.sqlite3')
+    bot = SimpleNamespace(create_forum_topic=AsyncMock(side_effect=[
+        SimpleNamespace(message_thread_id=10), SimpleNamespace(message_thread_id=11),
+    ]), send_message=AsyncMock(return_value=SimpleNamespace(message_id=50)), pin_chat_message=AsyncMock())
+    account = SimpleNamespace(id='seller', support_chat_id='support', system_chat_id='notifications')
+    support = SimpleNamespace(id='support', type=None, users=[], is_texting_allowed=True)
+    notifications = SimpleNamespace(id='notifications', type=None, users=[], is_texting_allowed=True)
+    sent = chat_message({'id': 'support-message', 'text': 'Заявка принята', 'buttons': [
+        {'type': 'REDIRECT', 'text': 'Чек-лист', 'url': 'https://playerok.com/terms-of-sale'},
+        {'type': 'CURRENT_BALANCE', 'text': 'Баланс', 'url': None},
+    ]})
+
+    async def run():
+        bridge = forum.ForumBridge(bot)
+        await bridge.bind(-100, 'seller')
+        await forum.relay(bridge, 'seller', support, sent, account=SimpleNamespace(
+            **vars(account), load_chat=Mock(return_value=support)), raise_errors=True)
+        await bridge.publish('seller', forum._normalized_room(account, notifications))
+        target = SimpleNamespace(chat=SimpleNamespace(id=-100), message_thread_id=11, message_id=15)
+        assert await bridge.claim_reply(target, 'seller') is None
+        target.message_thread_id = 10
+        assert await bridge.claim_reply(target, 'seller') == 'support'
+
+    asyncio.run(run())
+    assert bot.create_forum_topic.call_args_list[0].kwargs['icon_color'] == 0xFB6F5F
+    assert '🔴 Поддержка Playerok' in bot.send_message.call_args_list[1].kwargs['text']
+    buttons = bot.send_message.call_args_list[1].kwargs['reply_markup'].inline_keyboard
+    assert buttons[0][0].text == 'Чек-лист' and buttons[0][0].url == 'https://playerok.com/terms-of-sale'
+    assert buttons[1][0].text == 'Баланс' and buttons[1][0].url == 'https://playerok.com/chats/support'
 
 
 def test_group_bind_reaches_router_but_group_admin_panel_stays_private(smoke_panel, monkeypatch):

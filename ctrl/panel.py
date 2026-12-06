@@ -321,6 +321,7 @@ class Panel:
         await dispatch('PANEL_UP', [self])
         startup_notified = False
         health_task = asyncio.create_task(self._health_probe(), name='telegram-health-probe')
+        forum_task = None
         if self.proxy:
             from lib.util import proxy_display_parts
             ip, port, user, password = proxy_display_parts(self.proxy)
@@ -349,6 +350,9 @@ class Panel:
                     if not startup_notified:
                         await self._send_startup_message(playerok_ok=True)
                         startup_notified = True
+                        forum = getattr(self, 'forum', None)
+                        if forum and forum.state.get('active'):
+                            forum_task = asyncio.create_task(forum.resume_history(), name='telegram-forum-history')
                     self._polling_active = True
                     await self.dp.start_polling(self.bot, skip_updates=True, handle_signals=False)
                     if not self._stop_event.is_set():
@@ -369,7 +373,11 @@ class Panel:
                     self._polling_active = False
         finally:
             health_task.cancel()
-            await asyncio.gather(health_task, return_exceptions=True)
+            tasks = [health_task]
+            if forum_task is not None:
+                forum_task.cancel()
+                tasks.append(forum_task)
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _deliver(self, user_id: int, attempts: int = 4, **kwargs) -> Message:
         if self._send_lock is None:

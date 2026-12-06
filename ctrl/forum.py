@@ -1,4 +1,6 @@
 import asyncio
+from collections import defaultdict
+from copy import copy
 from logging import getLogger
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,14 +12,18 @@ from aiogram.types import LinkPreviewOptions, Message
 
 from lib.cfg import AppConf
 from lib.db import AppDb
+from lib import forum_history
 from pok.defs import RoomKind
 from pok.transport import MutationOutcomeUnknown
+from .forum_cards import SPECIAL_TITLES, customer, message_buttons, message_card, message_image, profile_card
 
 
 router = Router(name='forum')
 router.message.filter(F.chat.type.in_({'group', 'supergroup'}))
 logger = getLogger('cxh.forum')
 FORUM_COMMANDS = {'/forum_bind', '/forum_sync', '/forum_unbind'}
+ROOM_TYPES = {RoomKind.PM, *SPECIAL_TITLES}
+SPECIAL_ROOMS = {'support_chat_id': RoomKind.SUPPORT, 'system_chat_id': RoomKind.NOTIFICATIONS}
 
 
 def _engine():
@@ -52,9 +58,25 @@ def handles_group_message(message: Message) -> bool:
 
 
 def _topic_name(room, seller_id):
-    user = next((person.username for person in (room.users or [])
-                 if person and person.id != seller_id and person.username), '')
-    return ('Playerok · ' + (user or room.id))[:120]
+    if room.type in SPECIAL_TITLES:
+        return SPECIAL_TITLES[room.type]
+    return ('💬 ' + (getattr(customer(room, seller_id), 'username', None) or room.id))[:120]
+
+
+def room_kind(account, room):
+    for field, kind in SPECIAL_ROOMS.items():
+        if room.id and room.id == getattr(account, field, None):
+            return kind
+    return room.type
+
+
+def _normalized_room(account, room):
+    kind = room_kind(account, room)
+    if kind == room.type:
+        return room
+    normalized = copy(room)
+    normalized.type = kind
+    return normalized
 
 
 class ForumBridge:
@@ -62,6 +84,7 @@ class ForumBridge:
         self.bot = bot
         self.state = AppDb.get('playerok_forum') or {}
         self.lock = asyncio.Lock()
+        self.outbound = defaultdict(asyncio.Lock)
         self.syncing = False
 
     def _save(self):
@@ -92,32 +115,69 @@ class ForumBridge:
 
     @staticmethod
     async def _telegram(call, **kwargs):
-        try:
-            return await call(**kwargs)
-        except TelegramRetryAfter as error:
-            if error.retry_after > 30:
-                raise
-            await asyncio.sleep(error.retry_after + 0.3)
-            return await call(**kwargs)
+        while True:
+            try:
+                return await call(**kwargs)
+            except TelegramRetryAfter as error:
+                await asyncio.sleep(error.retry_after + 0.3)
 
     async def _topic(self, group_id, seller_id, room):
         topics = self.state['topics']
         topic = topics.get(room.id)
         if topic:
             return topic, False
-        opened = await self._telegram(self.bot.create_forum_topic, chat_id=group_id, name=_topic_name(room, seller_id))
-        topic = {'thread': opened.message_thread_id, 'incoming': [], 'outgoing': [], 'ready': False}
+        color = {RoomKind.SUPPORT: 0xFB6F5F, RoomKind.NOTIFICATIONS: 0xFFD67E}.get(room.type, 0x6FB9F0)
+        opened = await self._telegram(self.bot.create_forum_topic, chat_id=group_id, name=_topic_name(room, seller_id),
+                                      icon_color=color)
+        topic = {'thread': opened.message_thread_id, 'outgoing': []}
         topics[room.id] = topic
         self._save()
         return topic, True
 
-    async def _send_to_topic(self, group_id, topic, text):
-        await self._telegram(self.bot.send_message, chat_id=group_id, message_thread_id=topic['thread'],
-                             text=text, link_preview_options=LinkPreviewOptions(is_disabled=True))
+    async def _send_to_topic(self, group_id, topic, text, markup=None):
+        return await self._telegram(self.bot.send_message, chat_id=group_id, message_thread_id=topic['thread'],
+                                    text=text, parse_mode='HTML', reply_markup=markup,
+                                    link_preview_options=LinkPreviewOptions(is_disabled=True))
 
-    async def publish(self, seller_id, room, incoming=None, *, target_group=None):
-        from bot._forge import _build_plain
-        if room.type != RoomKind.PM or not room.id:
+    async def _profile(self, group_id, seller_id, room, topic, history):
+        text, markup, avatar = profile_card(room, seller_id, history)
+        card_id = topic.get('card_id')
+        sent = None
+        if card_id and (topic.get('card_photo') or not avatar):
+            try:
+                options = {'chat_id': group_id, 'message_id': card_id, 'parse_mode': 'HTML', 'reply_markup': markup}
+                if topic.get('card_photo'):
+                    await self._telegram(self.bot.edit_message_caption, **options, caption=text)
+                else:
+                    await self._telegram(self.bot.edit_message_text, **options, text=text,
+                                         link_preview_options=LinkPreviewOptions(is_disabled=True))
+                return
+            except TelegramBadRequest as error:
+                if 'message is not modified' in error.message.lower():
+                    return
+                if 'message to edit not found' not in error.message.lower():
+                    raise
+        if avatar:
+            try:
+                sent = await self._telegram(self.bot.send_photo, chat_id=group_id, message_thread_id=topic['thread'],
+                                            photo=avatar, caption=text, parse_mode='HTML', reply_markup=markup)
+            except TelegramBadRequest:
+                logger.debug('Telegram не загрузил аватар покупателя по URL')
+        topic['card_photo'] = sent is not None
+        if sent is None:
+            sent = await self._send_to_topic(group_id, topic, text, markup)
+        topic['card_id'] = sent.message_id
+        self._save()
+        try:
+            await self._telegram(self.bot.pin_chat_message, chat_id=group_id, message_id=sent.message_id,
+                                 disable_notification=True)
+            if card_id and card_id != sent.message_id:
+                await self._telegram(self.bot.unpin_chat_message, chat_id=group_id, message_id=card_id)
+        except TelegramAPIError:
+            logger.debug('Telegram не разрешил закрепить карточку покупателя')
+
+    async def publish(self, seller_id, room, incoming=None, *, target_group=None, history=None):
+        if room.type not in ROOM_TYPES or not room.id:
             return False
         async with self.lock:
             group_id = self.group(seller_id)
@@ -125,21 +185,35 @@ class ForumBridge:
                 return False
             topic, created = await self._topic(group_id, seller_id, room)
             try:
-                if not topic.get('ready'):
-                    await self._send_to_topic(group_id, topic,
-                                              f'Чат Playerok · https://playerok.com/chats/{room.id}\n'
-                                              'Текст и фото от администратора Velqo в этой теме отправляются покупателю.')
-                    topic['ready'] = True
+                status = getattr(room, 'is_texting_allowed', None)
+                read_only = room.type == RoomKind.NOTIFICATIONS or status is False or (
+                    status is None and topic.get('read_only', room.type == RoomKind.SUPPORT))
+                if topic.get('read_only') != read_only:
+                    topic['read_only'] = read_only
                     self._save()
-                event = incoming or (room.last_message if created else None)
-                if event is not None and event.id not in topic['incoming']:
-                    sender = getattr(event.user, 'username', None) or 'Playerok'
-                    if getattr(event.user, 'id', None) == seller_id:
-                        sender = 'Вы'
-                    body = _build_plain(event) or '[Сообщение без текста]'
-                    await self._send_to_topic(group_id, topic, f'{sender[:60]}\n{body[:3800]}')
-                    topic['incoming'] = [*topic['incoming'][-63:], event.id]
+                if 'incoming' in topic:
+                    forum_history.record(group_id, topic['thread'], *topic['incoming'])
+                    del topic['incoming']
                     self._save()
+                is_new = (incoming is not None and incoming.id and not getattr(incoming, 'deleted_at', None)
+                          and not forum_history.contains(group_id, topic['thread'], incoming.id))
+                if not topic.get('card_id') or history is not None:
+                    await self._profile(group_id, seller_id, room, topic, history or ())
+                if is_new:
+                    parts = message_card(room, incoming, seller_id)
+                    image = message_image(incoming)
+                    markup = message_buttons(room, incoming)
+                    if image and len(parts[0]) <= 950:
+                        try:
+                            await self._telegram(self.bot.send_photo, chat_id=group_id, message_thread_id=topic['thread'],
+                                                 photo=image, caption=parts[0], parse_mode='HTML', reply_markup=markup)
+                            parts.pop(0)
+                            markup = None
+                        except TelegramBadRequest:
+                            logger.debug('Telegram не загрузил изображение из сообщения Playerok')
+                    for index, part in enumerate(parts):
+                        await self._send_to_topic(group_id, topic, part, markup if index == 0 else None)
+                    forum_history.record(group_id, topic['thread'], incoming.id)
             except TelegramBadRequest as error:
                 if 'thread not found' in error.message.lower():
                     self.state['topics'].pop(room.id, None)
@@ -147,38 +221,104 @@ class ForumBridge:
                 raise
             return created
 
+    async def _history(self, account, room, group_id):
+        cursor = None
+        visited = set()
+        messages = []
+        while self.group(account.id) == group_id:
+            page = await asyncio.to_thread(account.load_messages, room.id, count=50, after_cursor=cursor)
+            messages.extend(m for m in page.messages if m and m.id and not m.deleted_at)
+            info = page.page_info
+            if not info or not info.has_next_page:
+                return messages
+            cursor = info.end_cursor
+            if not cursor or cursor in visited:
+                raise ValueError('Курсор истории Playerok не изменился')
+            visited.add(cursor)
+        return messages
+
+    async def _import_room(self, account, room_id, summary, group_id):
+        detailed = await asyncio.to_thread(account.load_chat, room_id) or summary
+        if detailed is None:
+            return False
+        detailed = _normalized_room(account, detailed)
+        history = await self._history(account, detailed, group_id)
+        created = await self.publish(account.id, detailed, target_group=group_id, history=history)
+        for item in reversed(history):
+            if self.group(account.id) != group_id:
+                break
+            await relay(self, account.id, detailed, item, target_group=group_id, raise_errors=True)
+        return created
+
+    async def _rooms(self, account, group_id):
+        added = set()
+        for field in SPECIAL_ROOMS:
+            ref = getattr(account, field, None)
+            if ref and ref not in added:
+                added.add(ref)
+                yield ref, None
+        cursor = None
+        visited = set()
+        while self.group(account.id) == group_id:
+            result = await asyncio.to_thread(account.load_chats, count=24, type=RoomKind.PM, after_cursor=cursor)
+            for room in result.chats:
+                if room and room.id not in added:
+                    added.add(room.id)
+                    yield room.id, room
+            info = result.page_info
+            if not info or not info.has_next_page:
+                return
+            cursor = info.end_cursor
+            if not cursor or cursor in visited:
+                raise ValueError('Курсор чатов Playerok не изменился')
+            visited.add(cursor)
+
     async def import_rooms(self, account, group_id):
         if self.syncing:
             return None
         self.syncing = True
         created = skipped = 0
-        cursor = None
-        visited = set()
         try:
-            while self.group(account.id) == group_id:
-                result = await asyncio.to_thread(account.load_chats, count=24, type=RoomKind.PM, after_cursor=cursor)
-                for room in result.chats:
-                    if self.group(account.id) != group_id:
-                        break
-                    if room is None:
-                        continue
-                    try:
-                        created += await self.publish(account.id, room, target_group=group_id)
-                    except TelegramAPIError as error:
-                        skipped += 1
-                        logger.warning('Импорт темы Telegram: %s', type(error).__name__)
-                        if isinstance(error, TelegramRetryAfter):
-                            return created, skipped
-                info = result.page_info
-                if not info or not info.has_next_page:
+            async for room_id, room in self._rooms(account, group_id):
+                if self.group(account.id) != group_id:
                     break
-                cursor = info.end_cursor
-                if not cursor or cursor in visited:
-                    raise ValueError('Курсор чатов Playerok не изменился')
-                visited.add(cursor)
+                try:
+                    created += await self._import_room(account, room_id, room, group_id)
+                except Exception as error:
+                    skipped += 1
+                    logger.warning('Импорт истории чата: %s', type(error).__name__)
+                    if isinstance(error, TelegramRetryAfter):
+                        return created, skipped
+            if not skipped and self.group(account.id) == group_id:
+                self.state['history_version'] = 1
+                self._save()
             return created, skipped
         finally:
             self.syncing = False
+
+    async def resume_history(self):
+        if not self.state.get('active') or self.state.get('history_version'):
+            return
+        for _ in range(20):
+            engine = _engine()
+            if engine:
+                group_id = self.group(engine.account.id)
+                if group_id is not None:
+                    try:
+                        counts = await self.import_rooms(engine.account, group_id)
+                        if counts is not None:
+                            logger.info('История Telegram-форума: новых тем %s, ошибок %s', *counts)
+                    except Exception as error:
+                        logger.warning('Фоновый импорт истории: %s', type(error).__name__)
+                return
+            await asyncio.sleep(3)
+
+    async def record_reply(self, message, seller_id, room_id, delivered_id):
+        async with self.lock:
+            if delivered_id and self.group(seller_id) == message.chat.id:
+                topic = self.state['topics'].get(room_id)
+                if topic and topic['thread'] == message.message_thread_id:
+                    forum_history.record(message.chat.id, topic['thread'], delivered_id)
 
     async def claim_reply(self, message, seller_id):
         async with self.lock:
@@ -187,6 +327,8 @@ class ForumBridge:
             for room_id, topic in self.state['topics'].items():
                 if topic['thread'] != message.message_thread_id:
                     continue
+                if topic.get('read_only'):
+                    return None
                 if message.message_id in topic['outgoing']:
                     return None
                 topic['outgoing'] = [*topic['outgoing'][-127:], message.message_id]
@@ -241,7 +383,7 @@ async def forum_bind(message: Message):
         return await _reply(message, 'Playerok ещё подключается. Проверьте /status в личном чате с ботом.')
     if not await forum.bind(message.chat.id, engine.account.id):
         return await _reply(message, 'Магазин уже привязан к другой группе. Сначала выполните там /forum_unbind.')
-    await _reply(message, 'Группа привязана. Начинаю импорт чатов Playerok.')
+    await _reply(message, 'Группа привязана. Загружаю переписки, карточки покупателей и заказы.')
     await _import(message, forum, engine.account)
 
 
@@ -254,7 +396,7 @@ async def _import(message, forum, account):
     if counts is None:
         return await _reply(message, 'Импорт уже идёт.')
     created, errors = counts
-    await _reply(message, f'Новых тем · {created}\nОшибок · {errors}\nДля повторного импорта используйте /forum_sync.')
+    await _reply(message, f'Новых тем · {created}\nОшибок импорта · {errors}\nОбновить переписки можно через /forum_sync.')
 
 
 @router.message(Command('forum_sync'))
@@ -292,13 +434,16 @@ async def forum_reply(message: Message):
     if not room_id:
         return
     try:
-        if message.photo:
-            with TemporaryDirectory() as directory:
-                photo = Path(directory) / 'photo.jpg'
-                await message.bot.download(message.photo[-1], destination=photo)
-                sent = await asyncio.to_thread(engine._push, room_id, text or None, str(photo), report_uncertain=True)
-        else:
-            sent = await asyncio.to_thread(engine._push, room_id, text, report_uncertain=True)
+        async with forum.outbound[room_id]:
+            if message.photo:
+                with TemporaryDirectory() as directory:
+                    photo = Path(directory) / 'photo.jpg'
+                    await message.bot.download(message.photo[-1], destination=photo)
+                    sent = await asyncio.to_thread(engine._push, room_id, text or None, str(photo), report_uncertain=True)
+            else:
+                sent = await asyncio.to_thread(engine._push, room_id, text, report_uncertain=True)
+            if sent:
+                await forum.record_reply(message, engine.account.id, room_id, getattr(sent, 'id', None))
     except MutationOutcomeUnknown:
         return await _reply(message, 'Playerok не подтвердил отправку. Проверьте сообщение в чате перед повтором.')
     except Exception as error:
@@ -315,8 +460,30 @@ async def forum_ignore_other_formats(message: Message):
             await _reply(message, 'Для ответа покупателю отправьте текст или фото.')
 
 
-async def relay(forum, seller_id, room, message):
+async def relay(forum, seller_id, room, message, *, target_group=None, raise_errors=False, account=None):
     try:
-        await forum.publish(seller_id, room, message)
+        group_id = forum.group(seller_id)
+        if group_id is None or (target_group is not None and target_group != group_id):
+            return
+        refresh_card = None
+        if account is not None:
+            room = _normalized_room(account, room)
+            topic = forum.state.get('topics', {}).get(room.id) or {}
+            if not topic.get('card_id') or message.deal:
+                try:
+                    detailed = await asyncio.to_thread(account.load_chat, room.id)
+                except Exception:
+                    detailed = None
+                if detailed:
+                    room = _normalized_room(account, detailed)
+                if message.deal:
+                    refresh_card = [message]
+        if getattr(message.user, 'id', None) == seller_id:
+            async with forum.outbound[room.id]:
+                await forum.publish(seller_id, room, message, target_group=group_id, history=refresh_card)
+        else:
+            await forum.publish(seller_id, room, message, target_group=group_id, history=refresh_card)
     except Exception as error:
+        if raise_errors:
+            raise
         logger.warning('Сообщение не доставлено в тему Telegram: %s', type(error).__name__)

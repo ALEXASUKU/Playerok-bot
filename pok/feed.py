@@ -170,9 +170,10 @@ class ListingShippedNotice(StreamCell):
 class Feed:
 
     def __init__(self, conn: Conn, ws_path: str = '/chats', processed_deals: list | None = None,
-                 since: datetime | None = None):
+                 since: datetime | None = None, on_chat_message=None):
         self.conn: Conn = conn
         self._since = since or datetime.now(timezone.utc)
+        self._on_chat_message = on_chat_message
         self.ws_path = '/' + (ws_path or 'chats').strip('/')
         self.chat_subscriptions = {}
         self.review_check_deals = []
@@ -467,6 +468,11 @@ class Feed:
                 if key in self._parsed_ws_message_ids:
                     return []
                 self._parsed_ws_message_ids.add(key)
+        if self._on_chat_message:
+            try:
+                self._on_chat_message(chat_obj, message)
+            except Exception:
+                self.logger.exception('Не удалось передать сообщение в Telegram-форум')
         try:
             out = self._parse_message_events(message, chat_obj)
         except Exception:
@@ -518,7 +524,17 @@ class Feed:
         return events
 
     def _recent_chats(self) -> list:
-        return self.chats[-MAX_CHAT_SUBSCRIPTIONS:]
+        if not self._on_chat_message:
+            return self.chats[-MAX_CHAT_SUBSCRIPTIONS:]
+        service_ids = self._service_chat_ids()
+        service = [entry for entry in self.chats if entry.id in service_ids]
+        regular = [entry for entry in self.chats if entry.id not in service_ids]
+        seats = MAX_CHAT_SUBSCRIPTIONS - len(service)
+        return (regular[-seats:] if seats > 0 else []) + service
+
+    def _service_chat_ids(self) -> list[str]:
+        configured = (getattr(self.conn, 'support_chat_id', None), getattr(self.conn, 'system_chat_id', None))
+        return list(dict.fromkeys(value for value in configured if isinstance(value, str) and value))
 
     def _trim_chat_subscriptions(self, generation: int | None = None) -> None:
         if len(self.chat_subscriptions) <= MAX_CHAT_SUBSCRIPTIONS:
@@ -679,6 +695,16 @@ class Feed:
                 self.logger.warning('Не удалось загрузить список чатов (%s/5): %s', attempt + 1, exc)
                 if self._sleep(min(30, 3 * (attempt + 1))):
                     return
+        if self._on_chat_message:
+            existing = {room.id for room in self.chats}
+            for room_id in self._service_chat_ids():
+                if room_id not in existing:
+                    try:
+                        room = self.conn.load_chat(room_id)
+                        if room:
+                            self.chats.append(room)
+                    except Exception:
+                        self.logger.debug('Служебный чат Playerok не загрузился при запуске')
         for chat_ in self.chats:
             yield RoomSnapshotReady(chat_)
         while not self._stop_event.is_set():

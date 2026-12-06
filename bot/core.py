@@ -1395,12 +1395,6 @@ class MarketBridge:
             return
         is_support = event.chat.id in (self.account.system_chat_id, self.account.support_chat_id)
         sender = _uname(event.message.user)
-        if not is_support and event.chat.type == RoomKind.PM:
-            panel, loop = _get_panel(), _get_panel_loop()
-            forum = getattr(panel, 'forum', None)
-            if forum and loop and forum.group(self.account.id):
-                from ctrl.forum import relay
-                asyncio.run_coroutine_threadsafe(relay(forum, self.account.id, event.chat, event.message), loop)
         if not is_support and self._blocked(sender):
             return
         if self._alert_on('system' if is_support else 'message'):
@@ -1899,10 +1893,21 @@ class MarketBridge:
         processed_deals: list = []
         feed_since = datetime.now(timezone.utc)
 
+        def relay_chat(room, message):
+            panel, loop = _get_panel(), _get_panel_loop()
+            forum = getattr(panel, 'forum', None)
+            group_id = forum.group(self.account.id) if forum else None
+            if group_id is not None and loop and not loop.is_closed():
+                from ctrl.forum import ROOM_TYPES, relay, room_kind
+                if room_kind(self.account, room) in ROOM_TYPES:
+                    asyncio.run_coroutine_threadsafe(
+                        relay(forum, self.account.id, room, message, target_group=group_id, account=self.account), loop)
+
         async def _event_loop():
             delay = 1
             while not self._stop_event.is_set():
-                feed = Feed(self.account, ws_path='/chats', processed_deals=processed_deals, since=feed_since)
+                feed = Feed(self.account, ws_path='/chats', processed_deals=processed_deals, since=feed_since,
+                            on_chat_message=relay_chat)
                 self._feed = feed
                 try:
                     for event in feed.listen():

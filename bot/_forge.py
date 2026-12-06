@@ -51,7 +51,7 @@ def _buttons(message: ChatMessage) -> list[tuple[str, str]]:
     return rows
 
 
-def _build_plain(message: ChatMessage) -> str:
+def _build_plain(message: ChatMessage, *, include_buttons: bool = True) -> str:
     parts: list[str] = []
     label = _event_label(message)
     if label:
@@ -67,8 +67,9 @@ def _build_plain(message: ChatMessage) -> str:
         if im is None:
             continue
         parts.append(f'[изображение] {im.url}' if getattr(im, 'url', None) else f'[изображение] id={im.id}')
-    for text, url in _buttons(message):
-        parts.append(f'[кнопка] {text}: {url}')
+    if include_buttons:
+        for text, url in _buttons(message):
+            parts.append(f'[кнопка] {text}: {url}')
     return '\n'.join(parts)
 
 

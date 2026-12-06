@@ -82,6 +82,27 @@ def test_system_message_with_deal_does_not_wait_for_hydration():
     assert [entry.type.name for entry in events] == ["NEW_DEAL", "ITEM_PAID"]
 
 
+def test_new_buyer_chat_and_paid_event_both_reach_forum():
+    hook = Mock()
+    conn = Mock()
+    room = chat({"id": "new", "type": "PM", "participants": [{"id": "buyer", "username": "buyer"}]})
+    conn.load_chat.return_value = room
+    feed = Feed(conn, on_chat_message=hook)
+    feed.q = Queue()
+    feed.ws = Mock()
+    frame = {"type": "next", "payload": {"data": {"chatUpdated": {
+        "id": "new", "lastMessage": {"id": "welcome", "text": "Hi", "user": {"id": "buyer"}},
+    }}}}
+    feed.process_ws_message(json.dumps(frame))
+    assert hook.call_args.args[0].id == "new"
+    assert hook.call_args.args[1].text == "Hi"
+    paid = chat_message({"id": "order", "text": "{{ITEM_PAID}}", "deal": {"id": "deal", "status": "PAID"}})
+    assert [event.type.name for event in feed._events_for_chat_message(room, paid)] == ["NEW_DEAL", "ITEM_PAID"]
+    hook.assert_called_with(room, paid)
+    assert feed._events_for_chat_message(room, paid) == []
+    assert hook.call_count == 2
+
+
 def test_plain_text_looking_like_system_event_without_deal_is_a_message():
     feed = Feed(Mock())
     feed._get_actual_message = Mock(return_value=None)
