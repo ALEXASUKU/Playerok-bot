@@ -140,6 +140,8 @@ def reboot() -> None:
 
 
 def set_console_title(title: str) -> None:
+    if not sys.stdout.isatty():
+        return
     if sys.platform == 'win32':
         ctypes.windll.kernel32.SetConsoleTitleW(title)
     elif sys.platform.startswith('linux'):

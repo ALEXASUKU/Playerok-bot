@@ -374,7 +374,7 @@ class CXHBot:
         try:
             await asyncio.wait_for(self._shutdown_event.wait(), timeout=seconds)
             return True
-        except TimeoutError:
+        except asyncio.TimeoutError:
             return False
 
     async def _run(self) -> None:

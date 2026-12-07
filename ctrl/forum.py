@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command
-from aiogram.types import LinkPreviewOptions, Message
+from aiogram.types import BotCommand, BotCommandScopeChat, LinkPreviewOptions, Message
 
 from lib.cfg import AppConf
 from lib.db import AppDb
@@ -22,6 +22,14 @@ router = Router(name='forum')
 router.message.filter(F.chat.type.in_({'group', 'supergroup'}))
 logger = getLogger('cxh.forum')
 FORUM_COMMANDS = {'/forum_bind', '/forum_sync', '/forum_unbind'}
+FORUM_MENU = [
+    BotCommand(command='start', description='Как пользоваться темами'),
+    BotCommand(command='status', description='Состояние синхронизации Playerok'),
+    BotCommand(command='forum_sync', description='Загрузить чаты и сообщения'),
+    BotCommand(command='forum_bind', description='Подключить магазин к группе'),
+    BotCommand(command='forum_unbind', description='Отключить пересылку в группу'),
+]
+FORUM_SYNC_INTERVAL = 60
 ROOM_TYPES = {RoomKind.PM, *SPECIAL_TITLES}
 SPECIAL_ROOMS = {'support_chat_id': RoomKind.SUPPORT, 'system_chat_id': RoomKind.NOTIFICATIONS}
 
@@ -112,6 +120,17 @@ class ForumBridge:
             self.state['active'] = False
             self._save()
             return True
+
+    async def set_commands(self, group_id, *, remove=False):
+        scope = BotCommandScopeChat(chat_id=group_id)
+        for language in (None, 'ru'):
+            try:
+                if remove:
+                    await self.bot.delete_my_commands(scope=scope, language_code=language)
+                else:
+                    await self.bot.set_my_commands(FORUM_MENU, scope=scope, language_code=language)
+            except TelegramAPIError as error:
+                logger.warning('Меню команд Telegram-форума: %s', type(error).__name__)
 
     @staticmethod
     async def _telegram(call, **kwargs):
@@ -221,13 +240,20 @@ class ForumBridge:
                 raise
             return created
 
-    async def _history(self, account, room, group_id):
+    async def _history(self, account, room_id, group_id, stop_at=None):
         cursor = None
         visited = set()
         messages = []
         while self.group(account.id) == group_id:
-            page = await asyncio.to_thread(account.load_messages, room.id, count=50, after_cursor=cursor)
-            messages.extend(m for m in page.messages if m and m.id and not m.deleted_at)
+            page = await asyncio.to_thread(account.load_messages, room_id, count=25 if stop_at else 50,
+                                           after_cursor=cursor)
+            for message in page.messages:
+                if not message or not message.id:
+                    continue
+                if message.id == stop_at:
+                    return messages
+                if not message.deleted_at:
+                    messages.append(message)
             info = page.page_info
             if not info or not info.has_next_page:
                 return messages
@@ -237,17 +263,30 @@ class ForumBridge:
             visited.add(cursor)
         return messages
 
-    async def _import_room(self, account, room_id, summary, group_id):
+    async def _import_room(self, account, room_id, summary, group_id, *, incremental):
+        topic = self.state['topics'].get(room_id) or {}
+        checkpoint = topic.get('history_head') if incremental and topic.get('card_id') else None
+        if checkpoint and getattr(getattr(summary, 'last_message', None), 'id', None) == checkpoint:
+            return False
+        history = await self._history(account, room_id, group_id, stop_at=checkpoint)
+        if self.group(account.id) != group_id or (checkpoint and not history):
+            return False
         detailed = await asyncio.to_thread(account.load_chat, room_id) or summary
         if detailed is None:
             return False
         detailed = _normalized_room(account, detailed)
-        history = await self._history(account, detailed, group_id)
-        created = await self.publish(account.id, detailed, target_group=group_id, history=history)
+        refresh_card = not checkpoint or any(message.deal for message in history)
+        created = await self.publish(account.id, detailed, target_group=group_id,
+                                     history=history if refresh_card else None)
         for item in reversed(history):
             if self.group(account.id) != group_id:
-                break
+                return created
             await relay(self, account.id, detailed, item, target_group=group_id, raise_errors=True)
+        async with self.lock:
+            topic = self.state['topics'].get(room_id) if self.group(account.id) == group_id else None
+            if history and topic and topic.get('history_head') != history[0].id:
+                topic['history_head'] = history[0].id
+                self._save()
         return created
 
     async def _rooms(self, account, group_id):
@@ -273,7 +312,7 @@ class ForumBridge:
                 raise ValueError('Курсор чатов Playerok не изменился')
             visited.add(cursor)
 
-    async def import_rooms(self, account, group_id):
+    async def import_rooms(self, account, group_id, *, incremental=False):
         if self.syncing:
             return None
         self.syncing = True
@@ -283,35 +322,36 @@ class ForumBridge:
                 if self.group(account.id) != group_id:
                     break
                 try:
-                    created += await self._import_room(account, room_id, room, group_id)
+                    created += await self._import_room(account, room_id, room, group_id, incremental=incremental)
                 except Exception as error:
                     skipped += 1
                     logger.warning('Импорт истории чата: %s', type(error).__name__)
                     if isinstance(error, TelegramRetryAfter):
                         return created, skipped
-            if not skipped and self.group(account.id) == group_id:
+            if not skipped and self.group(account.id) == group_id and not self.state.get('history_version'):
                 self.state['history_version'] = 1
                 self._save()
             return created, skipped
         finally:
             self.syncing = False
 
-    async def resume_history(self):
-        if not self.state.get('active') or self.state.get('history_version'):
-            return
-        for _ in range(20):
+    async def sync_forever(self):
+        ready = False
+        while True:
             engine = _engine()
-            if engine:
-                group_id = self.group(engine.account.id)
-                if group_id is not None:
-                    try:
-                        counts = await self.import_rooms(engine.account, group_id)
-                        if counts is not None:
-                            logger.info('История Telegram-форума: новых тем %s, ошибок %s', *counts)
-                    except Exception as error:
-                        logger.warning('Фоновый импорт истории: %s', type(error).__name__)
-                return
-            await asyncio.sleep(3)
+            group_id = self.group(engine.account.id) if engine else None
+            if group_id is not None:
+                try:
+                    counts = await self.import_rooms(engine.account, group_id, incremental=True)
+                    if counts is not None and (not ready or any(counts)):
+                        logger.info('Сверка Telegram-форума: новых тем %s, ошибок %s', *counts)
+                    ready = counts is not None and not counts[1]
+                except Exception as error:
+                    ready = False
+                    logger.warning('Сверка Telegram-форума: %s', type(error).__name__)
+            else:
+                ready = False
+            await asyncio.sleep(FORUM_SYNC_INTERVAL if group_id is not None else 5)
 
     async def record_reply(self, message, seller_id, room_id, delivered_id):
         async with self.lock:
@@ -384,6 +424,7 @@ async def forum_bind(message: Message):
     if not await forum.bind(message.chat.id, engine.account.id):
         return await _reply(message, 'Магазин уже привязан к другой группе. Сначала выполните там /forum_unbind.')
     await _reply(message, 'Группа привязана. Загружаю переписки, карточки покупателей и заказы.')
+    await forum.set_commands(message.chat.id)
     await _import(message, forum, engine.account)
 
 
@@ -404,8 +445,10 @@ async def forum_sync(message: Message):
     if not await _check_command_user(message):
         return
     engine, forum = _engine(), _forum()
-    if not engine or not forum or forum.group(engine.account.id) != message.chat.id:
+    if not _bound_group(message):
         return await _reply(message, 'Сначала привяжите эту группу командой /forum_bind.')
+    if not engine or forum.group(engine.account.id) != message.chat.id:
+        return await _reply(message, 'Playerok ещё подключается. Проверьте /status.')
     await _import(message, forum, engine.account)
 
 
@@ -416,8 +459,32 @@ async def forum_unbind(message: Message):
     forum = _forum()
     if forum and await forum.unbind(message.chat.id):
         await _reply(message, 'Связь с магазином отключена. Темы остаются в группе.')
+        await forum.set_commands(message.chat.id, remove=True)
     else:
         await _reply(message, 'Эта группа пока не привязана к Velqo.')
+
+
+@router.message(Command('start', 'help', 'menu'), _bound_group)
+async def forum_help(message: Message):
+    if not await _check_command_user(message):
+        return
+    username = (await message.bot.me()).username
+    await _reply(message, 'Эта группа подключена к Playerok. Откройте тему покупателя и напишите ответ прямо в ней.\n\n'
+                          '/status — состояние связи и число тем\n'
+                          '/forum_sync — сверить чаты и историю\n'
+                          f'Управление магазином — в личном чате с @{username}.')
+
+
+@router.message(Command('status', 'online'), _bound_group)
+async def forum_status(message: Message):
+    if not await _check_command_user(message):
+        return
+    engine, forum = _engine(), _forum()
+    connected = engine and forum.group(engine.account.id) == message.chat.id
+    connection = 'подключён' if connected else 'ожидается подключение'
+    sync = 'идёт сверка' if forum.syncing else 'включена'
+    await _reply(message, f'Playerok · {connection}\nПодключено тем · {len(forum.state["topics"])}\n'
+                          f'Синхронизация · {sync}')
 
 
 @router.message(F.text | F.photo, _bound_group)

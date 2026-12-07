@@ -351,8 +351,10 @@ class Panel:
                         await self._send_startup_message(playerok_ok=True)
                         startup_notified = True
                         forum = getattr(self, 'forum', None)
-                        if forum and forum.state.get('active'):
-                            forum_task = asyncio.create_task(forum.resume_history(), name='telegram-forum-history')
+                        if forum:
+                            forum_task = asyncio.create_task(forum.sync_forever(), name='telegram-forum-sync')
+                            if forum.state.get('active'):
+                                await forum.set_commands(forum.state['group'])
                     self._polling_active = True
                     await self.dp.start_polling(self.bot, skip_updates=True, handle_signals=False)
                     if not self._stop_event.is_set():

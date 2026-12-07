@@ -66,6 +66,56 @@ def test_import_and_outbound_deduplicate_across_restarts(monkeypatch, tmp_path):
     assert account.load_chats.call_args_list[1].kwargs['after_cursor'] == 'p2'
 
 
+def test_background_sync_restores_missing_topics_and_messages(monkeypatch, tmp_path):
+    stored = {'playerok_forum': {'group': -100, 'seller': 'shop', 'active': True,
+                                 'topics': {'old': {'thread': 10, 'card_id': 50, 'outgoing': []}},
+                                 'history_version': 1}}
+    monkeypatch.setattr(forum.AppDb, 'set', lambda name, data: stored.update({name: deepcopy(data)}))
+    monkeypatch.setattr(forum.AppDb, 'get', lambda name: deepcopy(stored.get(name)))
+    monkeypatch.setattr(forum.forum_history, 'DATABASE', tmp_path / 'history.sqlite3')
+    seen = chat_message({'id': 'seen', 'text': 'Уже в Telegram'})
+    missed = chat_message({'id': 'missed', 'text': 'Пропущенное сообщение'})
+    fresh = chat_message({'id': 'fresh', 'text': 'Новое сообщение'})
+    later = chat_message({'id': 'later', 'text': 'Второе новое сообщение'})
+    old_room = SimpleNamespace(id='old', type=RoomKind.PM, users=[], last_message=missed)
+    new_room = SimpleNamespace(id='new', type=RoomKind.PM, users=[], last_message=fresh)
+    histories = {'old': [missed, seen], 'new': [fresh]}
+
+    def page(room_id, **kwargs):
+        return SimpleNamespace(messages=histories[room_id], page_info=None)
+
+    account = SimpleNamespace(id='shop', load_chats=Mock(return_value=SimpleNamespace(
+        chats=[old_room, new_room], page_info=None)), load_messages=Mock(side_effect=page),
+        load_chat=Mock(side_effect={'old': old_room, 'new': new_room}.get))
+    bot = SimpleNamespace(create_forum_topic=AsyncMock(return_value=SimpleNamespace(message_thread_id=11)),
+                          send_message=AsyncMock(return_value=SimpleNamespace(message_id=51)),
+                          edit_message_text=AsyncMock(), pin_chat_message=AsyncMock())
+    forum.forum_history.record(-100, 10, seen.id)
+
+    async def run():
+        bridge = forum.ForumBridge(bot)
+        assert await bridge.import_rooms(account, -100, incremental=True) == (1, 0)
+        assert forum.forum_history.contains(-100, 10, missed.id)
+        assert forum.forum_history.contains(-100, 11, fresh.id)
+        assert stored['playerok_forum']['topics']['old']['history_head'] == missed.id
+        assert account.load_messages.call_count == 2
+        restarted = forum.ForumBridge(bot)
+        assert await restarted.import_rooms(account, -100, incremental=True) == (0, 0)
+        assert account.load_messages.call_count == 2
+        old_room.last_message = later
+        histories['old'].insert(0, later)
+        assert await restarted.import_rooms(account, -100, incremental=True) == (0, 0)
+        assert forum.forum_history.contains(-100, 10, later.id)
+        assert account.load_messages.call_args.kwargs['count'] == 25
+
+    asyncio.run(run())
+    bot.create_forum_topic.assert_awaited_once()
+    messages = [call.kwargs['text'] for call in bot.send_message.call_args_list]
+    assert sum('Пропущенное сообщение' in text for text in messages) == 1
+    assert sum('Второе новое сообщение' in text for text in messages) == 1
+    assert not any('Уже в Telegram' in text for text in messages)
+
+
 def test_only_configured_admin_can_reply_and_room_id_controls_routing(monkeypatch):
     monkeypatch.setattr(forum.AppConf, 'read', lambda _: {'bot': {'admins': [10]}})
     engine = SimpleNamespace(account=SimpleNamespace(id='seller'), _push=Mock(return_value=True))
@@ -150,7 +200,8 @@ def test_group_bind_reaches_router_but_group_admin_panel_stays_private(smoke_pan
     group = Chat(id=-100335, type='supergroup', is_forum=True)
 
     async def run():
-        for update_id, text in enumerate(('/start', '/forum_bind@smoke_bot', '/logs'), 77):
+        for update_id, text in enumerate(('/start', '/forum_bind@smoke_bot', '/logs',
+                                          '/start@smoke_bot', '/status', '/forum_sync'), 77):
             message = Message(message_id=update_id, date=datetime.now(timezone.utc), chat=group,
                               from_user=smoke.user(), text=text)
             await instance.dp.feed_update(instance.bot, Update(update_id=update_id, message=message))
@@ -158,5 +209,8 @@ def test_group_bind_reaches_router_but_group_admin_panel_stays_private(smoke_pan
     asyncio.run(run())
     assert instance.forum.group('shop') == group.id
     assert member.await_count == 2
-    assert session.calls.count('SendMessage') == 2
+    assert session.calls.count('SendMessage') == 5
+    assert session.calls.count('SetMyCommands') == 2
     assert any('Группа привязана' in text for text in session.texts)
+    assert any('Откройте тему покупателя' in text for text in session.texts)
+    assert any('Подключено тем' in text for text in session.texts)
